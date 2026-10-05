@@ -162,7 +162,7 @@ llm:
   # Leave blank to reuse `model`.
   chat_model: granite4.2:8b
   chat_ctx: 16384       # profile + posting + tailored.yaml + transcript
-  workers: 3            # descriptions read at once; ~1.6x faster than one by one
+  workers: 3            # sent at once; Ollama queues all but one unless OLLAMA_NUM_PARALLEL is raised
   max_chars: 6000       # descriptions are truncated to this before sending
   num_ctx: 8192
   timeout: 180          # per description; CPU inference is slow

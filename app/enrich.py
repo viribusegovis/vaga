@@ -281,12 +281,28 @@ def available(cfg):
     return True, "ok"
 
 
+def settled(job, title_terms):
+    """Is this posting out whatever the model would say about it?
+
+    Dismissed, closed, or rejected on its title: hard_reject drops these before
+    it reads a single extracted fact, so reading them only spends GPU time —
+    about one read in ten on this cache.
+    """
+    # Imported here: scout imports this module at its top.
+    import scout
+    if job.get("status") == "dismissed":
+        return True
+    return scout.hard_reject(job, {"title_terms": title_terms}) is not None
+
+
 def run(jobs, cfg, redo=False, limit=None, save=None):
     """Enrich cached jobs in place. Returns how many were enriched.
 
-    Runs a few descriptions at once: Ollama serves concurrent requests, and
-    measured on this machine four in parallel finish ~1.6x faster than four in
-    sequence. `save` is called every few jobs so a long pass shows up in the UI
+    Sends `workers` descriptions at once. Ollama 0.35 serves one at a time
+    unless OLLAMA_NUM_PARALLEL is raised, so the extra ones just queue; and
+    raising it barely helps on this machine's GPU (measured: 1.08x with 2
+    slots, 1.18x with 3 plus a q8_0 KV cache, the latter with more drift in the
+    answers). `save` is called every few jobs so a long pass shows up in the UI
     as it goes rather than only at the end.
     """
     ok, msg = available(cfg)
@@ -294,8 +310,11 @@ def run(jobs, cfg, redo=False, limit=None, save=None):
         print("  skipping LLM pass — " + msg, file=sys.stderr)
         return 0
 
+    # Re-read here rather than passed in, so a title word added in Preferences
+    # applies to the very next pass.
+    terms = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["reject"].get("title_terms", [])
     todo = [j for j in jobs.values()
-            if j.get("description") and (redo or not j.get("llm"))]
+            if j.get("description") and (redo or not j.get("llm")) and not settled(j, terms)]
     if limit:
         todo = todo[:limit]
     if not todo:

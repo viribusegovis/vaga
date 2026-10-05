@@ -268,8 +268,11 @@ whether a fetch takes 4 minutes or 12 — that's `granite4.2:3b`. `chat_model`
 answers one question at a time on a job page, where quality matters and volume
 is one — that's `granite4.2:8b`. Both are set in Preferences.
 
-Timings are three descriptions at a time; `llm.workers` controls that, and 3
-measured about 1.6x faster than one at a time.
+Timings are three descriptions at a time (`llm.workers`). Ollama 0.35 serves
+one request at a time by default, so the others queue; raising
+`OLLAMA_NUM_PARALLEL` measured only 1.08x faster with 2 slots on an RX 5700 XT,
+because the time goes on reading the description, which already saturates the
+GPU.
 
 The 8B's extra point is `work_mode` on a posting whose only signal is
 "Location Flexibility: Primary Location Only" — no regex would catch that, and

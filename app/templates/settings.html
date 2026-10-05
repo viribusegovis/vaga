@@ -324,7 +324,7 @@
   </div>
   <div class="row">
     <label>Descriptions read at once
-      <small>Concurrent requests to the model. 3 is about 1.6x faster than 1 here.</small></label>
+      <small>Sent to the model at once. Ollama answers one at a time unless OLLAMA_NUM_PARALLEL is raised.</small></label>
     <input type="number" name="workers" min="1" max="8" value="{{ llm.workers or 3 }}">
   </div>
   <div class="row">
