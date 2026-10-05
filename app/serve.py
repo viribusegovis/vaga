@@ -25,6 +25,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import assistant
+import careers
 import enrich
 import prefs
 import scout
@@ -76,7 +77,7 @@ def back_to(request):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, status: str = "all", q: str = "",
-          sort: str = "score", mode: str = ""):
+          sort: str = "score", mode: str = "", src: str = ""):
     cfg = prefs.load()
     jobs = store.load()
     kept, rejected = scout.judge(jobs, list(jobs), cfg, skills())
@@ -100,6 +101,10 @@ def index(request: Request, status: str = "all", q: str = "",
         shown = [j for j in shown if j["commute"] >= 0.5 or j.get("mode") == "remote"]
     elif mode:
         shown = [j for j in shown if j.get("mode") == mode]
+    if src == "linkedin":
+        shown = [j for j in shown if j.get("source", "linkedin") == "linkedin"]
+    elif src == "careers":
+        shown = [j for j in shown if j.get("source", "linkedin") != "linkedin"]
     if q:
         needle = scout.fold(q)
         shown = [j for j in shown if needle in scout.fold(
@@ -112,7 +117,7 @@ def index(request: Request, status: str = "all", q: str = "",
         shown = sorted(shown, key=lambda j: scout.fold(j.get("company", "")))
 
     def url(**over):
-        args = {"status": status, "q": q, "sort": sort, "mode": mode}
+        args = {"status": status, "q": q, "sort": sort, "mode": mode, "src": src}
         args.update(over)
         return "/?" + urlencode({k: v for k, v in args.items() if v and v != "all"
                                  or k == "status" and v == "all"})
@@ -121,8 +126,9 @@ def index(request: Request, status: str = "all", q: str = "",
     started = {j["id"] for j in shown if tailor.exists(scout.slug(j))}
 
     return render("index.html", request, page="jobs", jobs=shown, counts=counts,
-                  status=status, q=q, sort=sort, mode=mode, rejected=rejected,
+                  status=status, q=q, sort=sort, mode=mode, src=src, rejected=rejected,
                   slug=scout.slug, url=url, back=back_to(request), started=started,
+                  sources=SOURCES,
                   seq=fetch_seq["n"], tier=lambda s: tier(s, cutoff))
 
 
@@ -204,6 +210,7 @@ def detail_rows(job):
         ("Posted", job.get("posted") or "not stated"),
         ("First seen", job.get("first_seen") or "—"),
         ("Employment type", job.get("employment_type") or "—"),
+        ("Source", SOURCES.get(job.get("source", "linkedin"), job.get("source"))),
         ("LinkedIn seniority", job.get("seniority") or "—"),
         ("Job function", job.get("job_function") or "—"),
         ("Found by search", job.get("via") or "—"),
@@ -217,9 +224,23 @@ def detail_rows(job):
         ("Languages", ", ".join(llm.get("languages_required") or []) or "none stated"),
         ("Salary", llm.get("salary") or "not stated"),
         ("Read by model", "yes" if llm else "no — keywords only"),
-        ("LinkedIn id", job.get("id")),
+        ("Id", job.get("id")),
     ]
-    return [(k, v) for k, v in rows]
+    if job.get("closed"):
+        rows.insert(3, ("No longer listed", "since %s" % job["closed"]))
+    if job.get("source", "linkedin") != "linkedin":
+        # LinkedIn-only fields say nothing about a career-site posting.
+        rows = [r for r in rows if r[0] not in ("LinkedIn seniority", "Job function")]
+    return rows
+
+
+# Display names for job sources, for the chips and the job page.
+SOURCES = {
+    "linkedin": "LinkedIn", "greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby",
+    "recruitee": "Recruitee", "teamtailor": "Teamtailor", "personio": "Personio",
+    "smartrecruiters": "SmartRecruiters", "workable": "Workable", "workday": "Workday",
+    "bamboohr": "BambooHR", "jsonld": "careers page",
+}
 
 
 def ago(ts):
@@ -244,7 +265,7 @@ def job_page(request: Request, job_id: str):
     files = tailor.pdfs(slug)
     chat = assistant.history(job)
     llm_cfg = cfg.get("llm", {})
-    return render("job.html", request, page="jobs", job=job, slug=slug,
+    return render("job.html", request, page="jobs", job=job, slug=slug, sources=SOURCES,
                   chat=chat, presets=assistant.PRESETS,
                   chat_model=llm_cfg.get("chat_model") or llm_cfg.get("model", "?"),
                   proposed=assistant.proposed_yaml(chat[-1]["content"]) if chat and
@@ -524,6 +545,8 @@ def settings(request: Request):
                   scoring=cfg["scoring"], weights=cfg["scoring"]["weights"],
                   commute=cfg["scoring"]["commute"], llm=cfg.get("llm", {}),
                   fetch=cfg["fetch"], raw_yaml=prefs.raw(), stats=stats,
+                  careers=cfg.get("careers"), companies=careers.load_companies(),
+                  sources=SOURCES, brave_key=bool(os.environ.get("BRAVE_API_KEY")),
                   ollama_models=ollama_models(cfg.get("llm", {})))
 
 
@@ -621,6 +644,74 @@ async def save_llm(request: Request):
         ("fetch", "auto_every_minutes"): int(form["auto_every_minutes"]),
         ("llm", "workers"): int(form["workers"]),
     }))
+
+
+@app.post("/settings/careers")
+async def save_careers(request: Request):
+    form = await request.form()
+    err = prefs.update({
+        ("careers", "enabled"): "enabled" in form,
+        ("careers", "dataset"): "dataset" in form,
+        ("careers", "max_age_days"): int(form["max_age_days"]),
+        ("careers", "max_new"): int(form["max_new"]),
+    })
+    if err:
+        return done(err)
+    return done(prefs.update_block(("careers", "title_include"),
+                                   csv_list(form["title_include"]), 4))
+
+
+@app.post("/settings/companies")
+async def drop_companies(request: Request):
+    form = await request.form()
+    drop = {int(i) for i in form.getlist("drop")}
+    if not drop:
+        return done(ok="Nothing ticked, nothing removed.")
+    companies = careers.load_companies()
+    careers.save_companies([c for i, c in enumerate(companies) if i not in drop])
+    return done(ok="Stopped watching %d board%s." % (len(drop), "" if len(drop) == 1 else "s"))
+
+
+@app.post("/settings/companies/add")
+def add_company(url: str = Form(...), name: str = Form("")):
+    """Detect the board behind a careers URL and start watching it.
+
+    Runs in the request: detection is a handful of requests, a few seconds.
+    """
+    cfg = prefs.load()
+    hit = careers.detect(careers.Client(cfg["careers"]), url.strip())
+    if not hit:
+        return done("No job board Vaga can read was found behind %s. If the page builds "
+                    "its job list with JavaScript, try the link its job cards point to."
+                    % url.strip())
+    ats, slug, n = hit
+    companies = careers.load_companies()
+    label = name.strip() or careers.pretty(slug if ats != "jsonld" else
+                                           careers.urlparse(slug).hostname)
+    grown = careers.with_company(companies, label, ats, slug, "manual")
+    if len(grown) == len(companies):
+        return done(ok="Already watching that board (%s %s)." % (SOURCES[ats], slug))
+    careers.save_companies(grown)
+    return done(ok="Watching %s: %s board %s, %d open now. They arrive on the next fetch."
+                % (label, SOURCES[ats], slug, n))
+
+
+@app.post("/careers/fetch")
+def careers_fetch():
+    spawn("scout.py", ["--no-linkedin"], "career sites read")
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/careers/seed")
+def careers_seed():
+    spawn("careers.py", ["seed"], "Portugal list checked")
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/careers/discover")
+def careers_discover():
+    spawn("careers.py", ["discover"], "board discovery finished")
+    return RedirectResponse("/", status_code=303)
 
 
 @app.post("/settings/raw")

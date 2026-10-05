@@ -83,6 +83,102 @@
     <span class="muted" style="font-size:13px">Leave the last row's name blank to skip it.</span></div>
 </form>
 
+<!-- --------------------------------------------------------- career sites -->
+<div class="card sec" id="careers">
+  <h2>Career sites</h2>
+  {% if not careers %}
+    <p class="hint">searches.yaml has no <code class="mono">careers:</code> section yet.
+      Copy it from <code class="mono">searches.example.yaml</code> to turn this on.</p>
+  {% else %}
+  <p class="hint">Postings read straight from company job boards: Greenhouse, Lever,
+     Ashby, Teamtailor and the rest. Every posting comes from the board's live feed and
+     goes through the same deal-breakers and scoring as LinkedIn, so nothing stale or
+     unfiltered gets in. One closed on its board is flagged, then dropped.</p>
+
+  <form action="/settings/careers" method="post">
+    <div class="row">
+      <label>Read career sites on every fetch
+        <small>Off leaves Fetch new to LinkedIn alone.</small></label>
+      <input type="checkbox" name="enabled" {{ 'checked' if careers.enabled }}>
+    </div>
+    <div class="row">
+      <label>Search the daily dataset too
+        <small>~1.4M postings from ~29k boards, built from Common Crawl. Filtered for
+          remote-in-Europe and home-country roles; each match is re-checked live.
+          First run downloads ~70 MB, then once a day.</small></label>
+      <input type="checkbox" name="dataset" {{ 'checked' if careers.dataset }}>
+    </div>
+    <div class="row">
+      <label>Title must mention one of
+        <small>Boards list every role a company has. Comma separated; the rejected
+          title words above apply on top.</small></label>
+      <input type="text" name="title_include" value="{{ careers.title_include|join(', ') }}">
+    </div>
+    <div class="row">
+      <label>Drop postings older than
+        <small>Days. Some boards keep a posting open for months.</small></label>
+      <input type="number" name="max_age_days" min="1" max="365" value="{{ careers.max_age_days }}">
+    </div>
+    <div class="row">
+      <label>New dataset postings per run
+        <small>Newest first. Each one kept is also a model read.</small></label>
+      <input type="number" name="max_new" min="1" max="2000" value="{{ careers.max_new }}">
+    </div>
+    <div class="actions-bar"><button class="btn">Save</button></div>
+  </form>
+
+  <h3 style="margin:22px 0 6px; font-size:15px">Boards you watch ({{ companies|length }})</h3>
+  <form action="/settings/companies/add" method="post" class="actions-bar" style="margin-top:0">
+    <input type="text" name="url" placeholder="Paste a careers page URL" required style="flex:2">
+    <input type="text" name="name" placeholder="Name (optional)" style="flex:1">
+    <button class="btn">Add</button>
+  </form>
+
+  {% if companies %}
+  <form action="/settings/companies" method="post">
+    <table class="searches">
+      <thead><tr><th>Company</th><th>Board</th><th>Name on the board</th><th>Added by</th><th></th></tr></thead>
+      <tbody>
+        {% for c in companies %}
+        <tr>
+          <td>{{ c.name }}</td>
+          <td>{{ sources.get(c.ats, c.ats) }}</td>
+          <td class="mono" style="font-size:12.5px; word-break:break-all">{{ c.slug }}</td>
+          <td class="muted">{{ c.get('from', '') }}</td>
+          <td><label class="muted" style="font-size:12px">
+            <input type="checkbox" name="drop" value="{{ loop.index0 }}"> drop</label></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="actions-bar"><button class="btn btn-ghost">Remove ticked</button></div>
+  </form>
+  {% endif %}
+
+  <div class="actions-bar">
+    <form action="/careers/fetch" method="post">
+      <button class="btn" {% if run.state == 'running' %}disabled{% endif %}
+              title="Read every board and the dataset now, without the LinkedIn searches">
+        Fetch career sites now</button></form>
+    <form action="/careers/seed" method="post">
+      <button class="btn btn-ghost" {% if run.state == 'running' %}disabled{% endif %}
+              title="Find the job board of every company on marmelo/tech-companies-in-portugal">
+        Add boards from the Portugal tech list</button></form>
+    <form action="/careers/discover" method="post">
+      <button class="btn btn-ghost" {% if run.state == 'running' or not brave_key %}disabled{% endif %}
+              title="{{ 'Search every ATS for boards mentioning your discover_terms' if brave_key
+                        else 'Needs a Brave Search API key in the BRAVE_API_KEY environment variable' }}">
+        Discover boards with Brave</button></form>
+  </div>
+  {% if not brave_key %}
+    <p class="hint" style="margin-top:6px">Discovery needs a free
+      <a href="https://brave.com/search/api/" target="_blank" rel="noopener">Brave Search API</a>
+      key in the <code class="mono">BRAVE_API_KEY</code> environment variable. It only finds
+      boards; their postings are still read live, so a stale search result can't reach the list.</p>
+  {% endif %}
+  {% endif %}
+</div>
+
 <!-- -------------------------------------------------------- deal-breakers -->
 <form class="card sec" action="/settings/filters" method="post">
   <h2>Deal-breakers</h2>

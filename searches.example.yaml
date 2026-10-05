@@ -166,3 +166,62 @@ llm:
   max_chars: 6000       # descriptions are truncated to this before sending
   num_ctx: 8192
   timeout: 180          # per description; CPU inference is slow
+
+# -------------------------------------------------------------- career sites
+# Postings read straight from company job boards (Greenhouse, Lever, Ashby,
+# Teamtailor, ...), alongside the LinkedIn searches. See app/careers.py.
+#
+# Boards you watch live in companies.yaml: add one in Preferences -> Career
+# sites by pasting its careers URL. The dataset is a daily dump of ~1.4M
+# postings from ~29k boards; it is filtered for remote-in-Europe and
+# home-country roles and every match is re-read live before it is kept.
+careers:
+  enabled: true
+  dataset: true
+
+  # A title must contain one of these to be kept at all. Boards list every role
+  # the company has; this is what keeps sales and legal out of the job list.
+  # The reject.title_terms above apply on top.
+  title_include:
+    - software
+    - developer
+    - programmer
+    - programador
+    - desenvolvedor
+    - frontend
+    - front-end
+    - front end
+    - backend
+    - back-end
+    - back end
+    - full stack
+    - fullstack
+    - full-stack
+    - web
+    - devops
+    - platform engineer
+    - cloud engineer
+    - .net
+    - react
+    - typescript
+    - javascript
+    - node
+    - python
+    - c#
+  workers: 8          # boards read at once
+  timeout: 30
+  retries: 3
+
+  # Boards keep some postings open for months. Older than this is dropped.
+  max_age_days: 60
+
+  # New dataset postings checked live per run, newest first. Each one kept
+  # also costs a model read, so this bounds how long a run takes.
+  max_new: 300
+
+  # `python app/careers.py discover` searches every ATS host for each of these
+  # with Brave, to find boards the dataset does not have yet.
+  discover_terms:
+    - Portugal
+    - Lisbon
+    - Remote Europe

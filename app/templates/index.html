@@ -46,6 +46,12 @@
     {% endfor %}
   </select>
 
+  <select onchange="location = this.value">
+    {% for v, label in [('','All sources'), ('careers','Career sites'), ('linkedin','LinkedIn')] %}
+      <option value="{{ url(src=v) }}" {{ 'selected' if src == v }}>{{ label }}</option>
+    {% endfor %}
+  </select>
+
   <form action="/enrich" method="post">
     <button class="btn btn-ghost" {% if run.state == 'running' %}disabled{% endif %}
             title="Re-read every cached description with the local model">
@@ -90,6 +96,11 @@
       {% if j.status != 'new' %}
         <span class="chip status-{{ j.status }}">{{ j.status }}</span>
       {% endif %}
+      {% if j.closed %}<span class="chip bad" title="Its board stopped listing it on {{ j.closed }}">
+        No longer listed</span>{% endif %}
+      {% if j.source and j.source != 'linkedin' %}
+        <span class="chip" title="Read from the company's own job board">
+          {{ sources.get(j.source, j.source) }}</span>{% endif %}
 
       {% if j.mode == 'remote' %}<span class="chip ok">Remote</span>
       {% elif j.mode == 'hybrid' %}
@@ -170,7 +181,7 @@
     <h2>Nothing here yet</h2>
     <p>{% if q or status != 'all' %}No jobs match this filter.
          <a href="/">Show everything</a>.
-       {% else %}Hit <strong>Fetch new</strong> to search LinkedIn, or widen your
+       {% else %}Hit <strong>Fetch new</strong> to search LinkedIn and the career sites, or widen your
          searches in <a href="/settings">Preferences</a>.{% endif %}</p>
   </div>
 {% endfor %}

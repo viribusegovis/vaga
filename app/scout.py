@@ -1,21 +1,26 @@
-"""Search LinkedIn for jobs worth applying to, and rank them against the CV.
+"""Search LinkedIn and company career sites for jobs worth applying to, and
+rank them against the CV.
 
     python scout.py                     run every search in searches.yaml
-    python scout.py --only pt-dotnet    run one search
+    python scout.py --only pt-dotnet    run one LinkedIn search
     python scout.py --all               include postings seen on an earlier run
     python scout.py --no-llm            skip the description-reading pass
+    python scout.py --no-linkedin       career sites only
+    python scout.py --no-careers        LinkedIn only
 
 Reads the saved searches and rules from searches.yaml, pulls cards from
-LinkedIn's public jobs-guest endpoint, drops anything hitting a hard filter,
-scores the rest against cv/master.yaml, and writes results.md.
+LinkedIn's public jobs-guest endpoint and postings from the career sites
+careers.py reads, drops anything hitting a hard filter, scores the rest against
+cv/master.yaml, and writes results.md.
 
-The endpoint is the fragment LinkedIn serves to logged-out visitors. It is
-undocumented, rate-limited, and can change shape without notice, so every
+The LinkedIn endpoint is the fragment LinkedIn serves to logged-out visitors. It
+is undocumented, rate-limited, and can change shape without notice, so every
 selector below is best-effort and a parse miss degrades to a lower-confidence
 score rather than a crash.
 """
 
 import argparse
+import html as htmllib
 import json
 import re
 import sys
@@ -76,6 +81,31 @@ def fold(s):
 def term_re(term):
     """Word-boundary match that survives '.NET', 'C#', 'C++', 'Node.js'."""
     return re.compile(r"(?<![a-z0-9+#.])" + re.escape(fold(term)) + r"(?![a-z0-9+#])")
+
+
+REGION = re.compile(r"\b(europe|european|eu|emea|eea|cet|cest|schengen|"
+                    r"worldwide|anywhere|global|globally)\b")
+# Words that can sit beside a region without narrowing it.
+REGION_FILLER = re.compile(r"\b(remote|remotely|fully|full|distributed|wfh|remoto|"
+                           r"teletrabalho|work|from|home|based|time|zones?|timezones?|"
+                           r"union|only|first|in|within|or|and|the|preferred|countries)\b")
+
+
+def open_region(location):
+    """Does the location itself open the role to Europe or the world?
+
+    True for "Remote - EMEA", "Europe", "EU (Remote)", "Worldwide". False when
+    the word is just part of a place: "MUFG Global Service - Bengaluru",
+    "Anywhere in Belgium", "HY EMEA UK Frimley". A segment counts only when
+    nothing but region and filler words is left in it. careers.py filters on
+    this too.
+    """
+    for seg in re.split(r"[,;/|()]| - | – ", fold(location)):
+        if REGION.search(seg):
+            rest = re.sub(r"[^a-z]+", " ", REGION_FILLER.sub(" ", REGION.sub(" ", seg)))
+            if not rest.strip():
+                return True
+    return False
 
 
 def text_of(el):
@@ -231,7 +261,10 @@ def clean_html(el):
     for e in el.iter():
         if isinstance(e.tag, str):
             e.attrib.clear()
-    inner = (el.text or "") + "".join(
+    # el.text is already unescaped, so it has to be escaped again: "&lt;img
+    # onerror=...&gt;" at the start of a description would otherwise come back
+    # as a live tag, and this is rendered |safe. Children are escaped by tostring.
+    inner = htmllib.escape(el.text or "", quote=False) + "".join(
         html.tostring(c, encoding="unicode") for c in el)
     # LinkedIn pads with <p><br></p> for spacing; collapse the runs.
     inner = re.sub(r"(?:<p>\s*<br\s*/?>\s*</p>\s*)+", "", inner)
@@ -262,6 +295,11 @@ def parse_detail(body):
 
 def hard_reject(job, rules, commute=None):
     """Return the reason this job is not worth scoring, or None."""
+    # A career-site posting its board no longer lists has closed. One already
+    # marked interested or applied stays visible, flagged, rather than vanishing.
+    if job.get("closed") and job.get("status", "new") in ("new", "dismissed"):
+        return "no longer listed on the career site (since %s)" % job["closed"]
+
     title = fold(job.get("title", ""))
     for term in rules.get("title_terms", []):
         if term_re(term).search(title):
@@ -307,6 +345,10 @@ def hard_reject(job, rules, commute=None):
         # Bulgaria, so it has to actually permit working from home before it
         # counts. Anything that does not say is treated as not permitting it.
         scope = llm.get("remote_scope", "unclear")
+        # Career sites often say it in the location itself — "Remote - Europe" —
+        # and that is as good an answer as the model's.
+        if scope == "unclear" and open_region(job.get("location", "")):
+            scope = "eu_eea"
         allowed = [fold(c) for c in llm.get("remote_countries", [])]
         home = [fold(c) for c in countries]
         if scope == "listed" and not any(c in allowed for c in home):
@@ -329,12 +371,15 @@ def infer_mode(job):
 
     The model's answer counts only when it can quote the posting for it: asked
     without evidence it will commit to "onsite" from silence, which is how a
-    genuinely remote role got rejected for the city its employer sits in. Otherwise fall back to
-    the keyword scan, and finally to "unknown".
+    genuinely remote role got rejected for the city its employer sits in. Next
+    comes a career site's own workplace field, then the keyword scan, and
+    finally "unknown".
 
     There is deliberately no LinkedIn-workplace fallback here. The guest
     endpoint ignores the f_WT filter entirely — remote, hybrid and onsite return
     byte-identical results — so any workplace value derived from it is invented.
+    A career site's `ats_mode` is different: it is the employer's own structured
+    answer, read from their ATS.
     """
     llm = job.get("llm") or {}
     mode = llm.get("work_mode", "unclear")
@@ -342,6 +387,8 @@ def infer_mode(job):
         return mode
     if mode in ("remote", "hybrid", "onsite"):
         return mode
+    if job.get("ats_mode") in ("remote", "hybrid", "onsite"):
+        return job["ats_mode"]
     blob = fold("%s %s %s" % (job.get("title", ""), job.get("location", ""),
                               job.get("description", "")))
     if re.search(r"\bhybrid\b|\bhibrido\b", blob):
@@ -549,6 +596,41 @@ def write_results(kept, rejected, cutoff, blocked):
 
 # ------------------------------------------------------------------------- main
 
+def same_posting(job):
+    """Company and title, normalised: how one posting is recognised across sources."""
+    return (re.sub(r"[^a-z0-9]", "", fold(job.get("company", ""))),
+            re.sub(r"\s+", " ", fold(job.get("title", ""))).strip())
+
+
+def origin(job):
+    return "linkedin" if job.get("source", "linkedin") == "linkedin" else "careers"
+
+
+def dedupe(found, jobs):
+    """Drop newly found postings that are already cached under the other source.
+
+    The same opening is often on LinkedIn and on the company's own board. Only
+    that cross-source copy is dropped: one company can genuinely have five
+    ".NET Developer" openings, and those all arrive from the same source. A
+    posting already in the cache always survives, so its status and note are
+    never split from it. A closed copy blocks nothing, so a reposted role shows
+    up again. Between two new copies the career-site one wins: it links
+    straight to the employer's form and arrived with its description.
+    """
+    known = {(origin(j), same_posting(j)) for j in jobs.values() if not j.get("closed")}
+    out = {}
+    for jid, job in sorted(found.items(), key=lambda kv: origin(kv[1]) == "linkedin"):
+        if jid in jobs:
+            out[jid] = job
+            continue
+        other = "careers" if origin(job) == "linkedin" else "linkedin"
+        if (other, same_posting(job)) in known:
+            continue
+        known.add((origin(job), same_posting(job)))
+        out[jid] = job
+    return out
+
+
 def judge(jobs, ids, cfg, skills):
     """Filter and score the given job ids. Returns (kept, rejected)."""
     kept, rejected = [], []
@@ -570,17 +652,19 @@ def judge(jobs, ids, cfg, skills):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="LinkedIn job scout")
-    ap.add_argument("--only", metavar="ID", help="run just this search")
+    ap = argparse.ArgumentParser(description="Job scout: LinkedIn plus company career sites")
+    ap.add_argument("--only", metavar="ID", help="run just this LinkedIn search")
     ap.add_argument("--all", action="store_true", help="include already-seen postings")
     ap.add_argument("--no-llm", action="store_true", help="skip the description pass")
+    ap.add_argument("--no-linkedin", action="store_true", help="career sites only")
+    ap.add_argument("--no-careers", action="store_true", help="LinkedIn only")
     args = ap.parse_args()
 
     cfg = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     skills = yaml.safe_load(MASTER.read_text(encoding="utf-8"))["skills"]
     jobs = store.load()
 
-    searches = cfg["searches"]
+    searches = [] if args.no_linkedin else cfg["searches"]
     if args.only:
         searches = [s for s in searches if s["id"] == args.only]
         if not searches:
@@ -591,20 +675,38 @@ def main():
     for spec in searches:
         print("  %s: %s in %s" % (spec["id"], spec["keywords"], spec.get("location", "")))
         for job in li.search(spec, spec.get("pages", 2)):
-            found.setdefault(job["id"], dict(job, via=spec["id"]))
+            found.setdefault(job["id"], dict(job, via=spec["id"], source="linkedin"))
         print("    %d unique so far" % len(found), flush=True)
 
-    fresh = store.merge(jobs, found)
-    print("")
-    print("%d found, %d new" % (len(found), len(fresh)), flush=True)
+    # --only names one LinkedIn search, so it means "just that".
+    gone = set()
+    if cfg.get("careers", {}).get("enabled") and not (args.no_careers or args.only):
+        # Imported here, not at the top: careers builds on this module's helpers.
+        import careers
+        got, gone = careers.collect(cfg, jobs)
+        found.update(got)
 
-    # Descriptions, for the new ones only — the fetch budget is the scarce bit.
+    found = dedupe(found, jobs)
+    fresh = store.merge(jobs, found)
+    today = date.today().isoformat()
+    for jid in found:
+        jobs[jid].pop("closed", None)
+    for jid in gone:
+        jobs[jid].setdefault("closed", today)
+    print("")
+    print("%d found, %d new%s" % (len(found), len(fresh),
+                                  ", %d no longer listed" % len(gone) if gone else ""),
+          flush=True)
+
+    # Descriptions, for the new LinkedIn ones only — the fetch budget is the
+    # scarce bit. Career-site postings arrive with theirs.
     budget = cfg["fetch"]["max_details"]
     wanted = [jid for jid in sorted(fresh, key=lambda j: jobs[j].get("posted", ""),
                                     reverse=True)
+              if jobs[jid].get("source", "linkedin") == "linkedin"
               # Skip the fetch when the title alone already disqualifies it.
-              if not hard_reject(jobs[jid],
-                                 {"title_terms": cfg["reject"].get("title_terms", [])})]
+              and not hard_reject(jobs[jid],
+                                  {"title_terms": cfg["reject"].get("title_terms", [])})]
     wanted = wanted[:budget]
     for n, jid in enumerate(wanted, 1):
         jobs[jid].update(li.detail(jid))

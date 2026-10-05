@@ -1,17 +1,25 @@
 """The cached job records that scout, enrich and serve all read and write.
 
-One file, `jobs.json`, keyed by LinkedIn job id. It holds the full posting —
-description included — so the LLM pass and the web UI can work without going
-back to LinkedIn, and so re-scoring after a weights change costs nothing.
+One file, `jobs.json`, keyed by job id: LinkedIn's numeric id, or for a
+career-site posting an id careers.py builds from the ATS, board and posting
+("gh-feedzai-4012345"). It holds the full posting — description included — so
+the LLM pass and the web UI can work without going back to the source, and so
+re-scoring after a weights change costs nothing.
 
 Record shape:
 
     {"id", "title", "company", "location", "url", "posted",
      "description", "seniority", "employment_type",   # from the detail fetch
+     "source": "linkedin" | "greenhouse" | ...,       # absent on old LinkedIn records
      "first_seen", "via",                             # bookkeeping
      "status": "new" | "interested" | "applied" | "dismissed",
      "note": "",
      "llm": {...}}                                    # see enrich.py, may be absent
+
+Career-site records also carry "board" ("greenhouse:feedzai"), "native" (the
+ATS's own posting id), "ats_mode" (the employer's structured remote/hybrid/
+onsite field, when the feed has one) and "closed" (the date the posting stopped
+being listed, when it has).
 """
 
 import json
@@ -27,6 +35,7 @@ ROOT = APP.parent
 CV = ROOT / "cv"
 DATA = ROOT / "data"
 CONFIG = ROOT / "searches.yaml"
+COMPANIES = ROOT / "companies.yaml"
 
 JOBS = DATA / "jobs.json"
 LEGACY_SEEN = DATA / "seen.json"

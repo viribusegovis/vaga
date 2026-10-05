@@ -57,7 +57,8 @@
   {% if llm.summary %}<p class="summary" style="margin-left:0;margin-right:0">{{ llm.summary }}</p>{% endif %}
 
   <div class="job-foot" style="margin:16px -22px -20px; border-radius:0">
-    <a class="btn" href="{{ job.url }}" target="_blank" rel="noopener">Open on LinkedIn ↗</a>
+    <a class="btn" href="{{ job.url }}" target="_blank" rel="noopener">
+      Open on {{ sources.get(job.source or 'linkedin', 'the company site') }} ↗</a>
     {% if job.company_url %}
       <a class="btn btn-ghost" href="{{ job.company_url }}" target="_blank" rel="noopener">
         {{ job.company }} ↗</a>
