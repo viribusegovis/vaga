@@ -450,12 +450,15 @@ def start(script, args):
     """Start a CLI script with its output piped back line by line.
 
     -u and line buffering so progress reaches the page as it happens rather
-    than all at once when the run ends.
+    than all at once when the run ends. UTF-8 on both ends: a pipe otherwise
+    gets the Windows codepage, and a job title outside it (e.g. Greek
+    homoglyphs) kills the run.
     """
     return subprocess.Popen(
         [sys.executable, "-u", str(store.APP / script)] + args,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, cwd=store.APP, bufsize=1)
+        text=True, encoding="utf-8", cwd=store.APP, bufsize=1,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
 def spawn(script, args, label, after):
@@ -472,18 +475,23 @@ def spawn(script, args, label, after):
             run_state.update(state="running", output="", failed=False,
                              step="starting…")
             lines = []
-            proc = start(script, args)
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    lines.append(line)
-                    run_state["step"] = line.strip()
-            proc.wait()
-            if proc.returncode == 0 and after:
-                after()
-            run_state.update(state="idle", failed=proc.returncode != 0, step="",
-                             output="\n".join(lines)[-4000:] or label)
-            fetch_seq["n"] += 1
+            returncode = None
+            try:
+                proc = start(script, args)
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        lines.append(line)
+                        run_state["step"] = line.strip()
+                returncode = proc.wait()
+                if returncode == 0 and after:
+                    after()
+            finally:
+                # Reset even if this thread dies, so the page never shows a
+                # run that is no longer happening.
+                run_state.update(state="idle", failed=returncode != 0, step="",
+                                 output="\n".join(lines)[-4000:] or label)
+                fetch_seq["n"] += 1
 
     threading.Thread(target=work, daemon=True).start()
 
