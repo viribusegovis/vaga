@@ -9,6 +9,7 @@ write back to the same files scout.py reads, so the CLI and the UI never
 disagree about state.
 """
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -49,6 +50,13 @@ run_state = {"state": "idle", "output": "", "failed": False, "step": ""}
 # auto-updating view must not do.
 fetch_seq = {"n": 0}
 
+# The model reads descriptions in a process of its own, after a fetch rather
+# than inside it: at ~30s a description, a fetch would otherwise only end when
+# the model does. It has its own lock, so Fetch new stays usable meanwhile, and
+# it saves only its facts (store.save_facts), so neither undoes the other.
+read_guard = threading.Lock()
+read_state = {"state": "idle", "step": "", "next": None, "proc": None, "passes": 0}
+
 
 def skills():
     return yaml.safe_load(scout.MASTER.read_text(encoding="utf-8"))["skills"]
@@ -62,6 +70,7 @@ def tier(score, cutoff):
 
 def render(name, request, **ctx):
     ctx.setdefault("run", run_state)
+    ctx.setdefault("read", read_state)
     ctx.setdefault("flash", request.query_params.get("msg"))
     ctx.setdefault("flash_kind", request.query_params.get("kind", "ok"))
     return HTMLResponse(templates.get_template(name).render(**ctx))
@@ -430,8 +439,24 @@ async def apply_yaml(request: Request, job_id: str):
 
 # ------------------------------------------------------------- background runs
 
-def spawn(script, args, label):
-    """Run a CLI script in a worker thread, streaming its progress to the page."""
+def start(script, args):
+    """Start a CLI script with its output piped back line by line.
+
+    -u and line buffering so progress reaches the page as it happens rather
+    than all at once when the run ends.
+    """
+    return subprocess.Popen(
+        [sys.executable, "-u", str(store.APP / script)] + args,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, cwd=store.APP, bufsize=1)
+
+
+def spawn(script, args, label, after):
+    """Run a CLI script in a worker thread, streaming its progress to the page.
+
+    `after()`, when given, runs once the script has succeeded, before the page
+    is told the run is over.
+    """
     if busy.locked():
         return
 
@@ -440,18 +465,15 @@ def spawn(script, args, label):
             run_state.update(state="running", output="", failed=False,
                              step="starting…")
             lines = []
-            # -u and line buffering so progress reaches the page as it happens
-            # rather than all at once when the run ends.
-            proc = subprocess.Popen(
-                [sys.executable, "-u", str(store.APP / script)] + args,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, cwd=store.APP, bufsize=1)
+            proc = start(script, args)
             for line in proc.stdout:
                 line = line.rstrip()
                 if line:
                     lines.append(line)
                     run_state["step"] = line.strip()
             proc.wait()
+            if proc.returncode == 0 and after:
+                after()
             run_state.update(state="idle", failed=proc.returncode != 0, step="",
                              output="\n".join(lines)[-4000:] or label)
             fetch_seq["n"] += 1
@@ -459,15 +481,61 @@ def spawn(script, args, label):
     threading.Thread(target=work, daemon=True).start()
 
 
+def read_in_background(args):
+    """Run enrich.py beside the app, streaming its progress to read_state.
+
+    A pass picks the postings it reads when it starts, so a request that
+    arrives while one runs (a fetch finished meanwhile) queues one more pass
+    instead of being dropped; --redo wins if any request asked for it.
+    """
+    with read_guard:
+        if read_state["state"] == "running":
+            queued = read_state["next"] or []
+            read_state["next"] = ["--redo"] if "--redo" in args + queued else []
+            return
+        read_state.update(state="running", step="starting…", next=None)
+
+    def work():
+        current = args
+        try:
+            while current is not None:
+                proc = start("enrich.py", current)
+                read_state["proc"] = proc
+                for line in proc.stdout:
+                    if line.strip():
+                        read_state["step"] = line.strip()
+                proc.wait()
+                with read_guard:
+                    current, read_state["next"] = read_state["next"], None
+        finally:
+            with read_guard:
+                read_state.update(state="idle", step="", proc=None, next=None)
+                read_state["passes"] += 1
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def read_after_fetch():
+    """Hand the postings a fetch saved to the model, when the model is on."""
+    if prefs.load().get("llm", {}).get("enabled"):
+        read_in_background([])
+
+
 @app.post("/search")
 def search():
-    spawn("scout.py", [], "search finished")
+    spawn("scout.py", ["--no-llm"], "search finished", read_after_fetch)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/search/fast")
+def search_fast():
+    spawn("scout.py", ["--fast", "--no-llm"], "quick fetch finished", read_after_fetch)
     return RedirectResponse("/", status_code=303)
 
 
 @app.post("/enrich")
 def reenrich():
-    spawn("enrich.py", ["--redo"], "descriptions re-read")
+    read_in_background(["--redo"])
     return RedirectResponse("/", status_code=303)
 
 
@@ -479,6 +547,9 @@ def status():
         "state": run_state["state"],
         "step": run_state.get("step", ""),
         "seq": fetch_seq["n"],
+        "reading": read_state["state"],
+        "read_step": read_state["step"],
+        "read_passes": read_state["passes"],
         "total": len(jobs),
         "unread": sum(1 for j in jobs.values()
                       if j.get("description") and not j.get("llm")),
@@ -489,12 +560,18 @@ def status():
 def shutdown():
     """Close the app from its own page, or from `launcher.py stop`.
 
-    Refused while a search or enrichment is running: those write jobs.json as
-    they go, and killing one mid-write is the only way to damage the cache.
+    Refused while a fetch is running: it holds its own copy of the jobs and
+    saves it whole, so stopping it loses what it fetched. The background reader
+    is stopped instead of waited for, which can take hours: its facts are on
+    disk within a second of each read, so only the read in progress is lost.
     """
     if busy.locked():
         return JSONResponse(
             {"error": "a run is in progress — let it finish first"}, status_code=409)
+    proc = read_state["proc"]
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        proc.wait()
 
     def bye():
         time.sleep(0.4)          # let this response reach the browser first
@@ -516,7 +593,7 @@ def auto_fetch_loop():
             continue
         time.sleep(minutes * 60)
         if not busy.locked():
-            spawn("scout.py", [], "scheduled search finished")
+            spawn("scout.py", ["--no-llm"], "scheduled search finished", read_after_fetch)
 
 
 # ------------------------------------------------------------------ preferences
@@ -679,7 +756,7 @@ def add_company(url: str = Form(...), name: str = Form("")):
     Runs in the request: detection is a handful of requests, a few seconds.
     """
     cfg = prefs.load()
-    hit = careers.detect(careers.Client(cfg["careers"]), url.strip())
+    hit = asyncio.run(careers.detect_url(cfg["careers"], url.strip()))
     if not hit:
         return done("No job board Vaga can read was found behind %s. If the page builds "
                     "its job list with JavaScript, try the link its job cards point to."
@@ -698,19 +775,19 @@ def add_company(url: str = Form(...), name: str = Form("")):
 
 @app.post("/careers/fetch")
 def careers_fetch():
-    spawn("scout.py", ["--no-linkedin"], "career sites read")
+    spawn("scout.py", ["--no-linkedin", "--no-llm"], "career sites read", read_after_fetch)
     return RedirectResponse("/", status_code=303)
 
 
 @app.post("/careers/seed")
 def careers_seed():
-    spawn("careers.py", ["seed"], "Portugal list checked")
+    spawn("careers.py", ["seed"], "Portugal list checked", None)
     return RedirectResponse("/", status_code=303)
 
 
 @app.post("/careers/discover")
 def careers_discover():
-    spawn("careers.py", ["discover"], "board discovery finished")
+    spawn("careers.py", ["discover"], "board discovery finished", None)
     return RedirectResponse("/", status_code=303)
 
 

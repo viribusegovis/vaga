@@ -11,7 +11,7 @@ A board gets read one of two ways:
   companies.yaml  boards you chose. Every listing is read from the company's
                   own ATS on each run.
   the dataset     a daily dump of ~1.4M postings from ~29k boards, built from
-                  Common Crawl by Feashliaa/job-board-aggregator. It is filtered
+                  Common Crawl by Riley-Dorrington/job-board-aggregator. It is filtered
                   here for remote-in-Europe and home-country roles, then every
                   match is re-read live from its ATS, so a posting that closed
                   since the dump is dropped instead of shown.
@@ -29,6 +29,7 @@ Fetching itself runs from scout.py, so "Fetch new" covers both sources.
 """
 
 import argparse
+import asyncio
 import gzip
 import hashlib
 import html as htmllib
@@ -36,10 +37,9 @@ import json
 import os
 import re
 import sys
-import threading
-import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from email.utils import parsedate_to_datetime
@@ -49,6 +49,7 @@ import httpx
 import yaml
 from lxml import etree, html
 
+import net
 import scout
 import store
 
@@ -60,7 +61,7 @@ if hasattr(sys.stdout, "reconfigure"):
 COMPANIES = store.COMPANIES
 CACHE = store.DATA / "careers"
 
-DATASET = "https://feashliaa.github.io/job-board-data/data/chunks"
+DATASET = "https://riley-dorrington.github.io/job-board-data/data/chunks"
 PORTUGAL_LIST = ("https://raw.githubusercontent.com/marmelo/"
                  "tech-companies-in-portugal/master/README.md")
 BRAVE = "https://api.search.brave.com/res/v1/web/search"
@@ -85,27 +86,33 @@ FEED_ERRORS = (FetchError, ValueError, KeyError, TypeError, AttributeError, etre
 
 
 class Client:
-    """httpx with bounded, backed-off retries on transient failures only.
+    """The shared async client with bounded, backed-off retries on transient
+    failures only, paced per host by `gates` (see net.py).
 
     404 and 410 come back as None rather than raising, because on these feeds
     they mean something specific: the board or the posting does not exist (any
     more). Callers decide whether that is an error (a board you listed) or news
-    (a posting that closed).
+    (a posting that closed). 304 comes back as the response, for the caller
+    that sent a validator.
     """
 
-    def __init__(self, cfg):
-        self.retries = cfg["retries"]
-        self.http = httpx.Client(
-            timeout=cfg["timeout"], follow_redirects=True,
-            headers={"User-Agent": scout.UA,
-                     "Accept-Language": "en-GB,en;q=0.9,pt;q=0.8"})
+    def __init__(self, http, gates, retries, timeout):
+        self.http = http
+        self.gates = gates
+        self.retries = retries
+        self.timeout = timeout
 
-    def request(self, method, url, **kw):
+    async def request(self, method, url, **kw):
         wait = 1.0
         problem = ""
-        for attempt in range(1, self.retries + 1):
+        gate = self.gates.for_url(url)
+        attempt = 0
+        while True:
+            attempt += 1
+            limited = False
             try:
-                r = self.http.request(method, url, **kw)
+                async with gate:
+                    r = await self.http.request(method, url, timeout=self.timeout, **kw)
             except httpx.HTTPError as e:
                 problem = "%s: %s" % (type(e).__name__, e)
             else:
@@ -117,23 +124,64 @@ class Client:
                     raise FetchError("%s %s -> HTTP %d: %s" % (
                         method, url, r.status_code, r.text[:200].strip()))
                 problem = "HTTP %d" % r.status_code
-            if attempt < self.retries:
-                print("    ! %s on %s, retry %d in %.0fs" % (problem, url, attempt, wait),
-                      file=sys.stderr)
-                time.sleep(wait)
-                wait *= 2
-        raise FetchError("%s %s failed after %d attempts: %s"
-                         % (method, url, self.retries, problem))
+                if r.status_code == 429 and blocked_by_cloudflare(r):
+                    # Measured on Workday: the very first request can get this,
+                    # while a plain curl from the same address at the same
+                    # moment does not, and it comes and goes between runs.
+                    # Five attempts over ~15s never lifted it, so this board
+                    # waits for the next run instead of holding this one.
+                    raise FetchError("%s %s -> 429 page from Cloudflare's bot check; skipped "
+                                     "this run" % (method, url))
+                limited = r.status_code == 429
+            # A host that says "slow down" gets its own, longer patience.
+            allowed = max(self.retries, gate.patience) if limited else self.retries
+            if attempt >= allowed:
+                raise FetchError("%s %s failed after %d attempts: %s"
+                                 % (method, url, attempt, problem))
+            pause = net.jittered(wait)
+            if limited:
+                # Every request to this host waits, not just this one.
+                pause = net.retry_after(r) or pause
+                gate.back_off(pause)
+            print("    ! %s on %s, retry %d in %.0fs" % (problem, url, attempt, pause),
+                  file=sys.stderr)
+            await asyncio.sleep(pause)
+            wait *= 2
 
-    def json(self, url, headers):
-        r = self.request("GET", url, headers=headers)
+    async def json(self, url, headers):
+        r = await self.request("GET", url, headers=headers)
         if r is None:
             return None
-        try:
-            return r.json()
-        except ValueError:
-            raise FetchError("GET %s returned %s, not JSON: %s" % (
-                url, r.headers.get("content-type", "?"), r.text[:200].strip()))
+        return parse_json(url, r)
+
+
+def blocked_by_cloudflare(r):
+    """A Cloudflare block page rather than the API's own answer."""
+    return (r.headers.get("server", "").lower() == "cloudflare"
+            and "text/html" in r.headers.get("content-type", ""))
+
+
+def parse_json(url, r):
+    try:
+        return r.json()
+    except ValueError:
+        raise FetchError("GET %s returned %s, not JSON: %s" % (
+            url, r.headers.get("content-type", "?"), r.text[:200].strip()))
+
+
+@asynccontextmanager
+async def open_client(ccfg):
+    """A careers Client on its own connection pool, for the subcommands and the
+    web app's "add a board". A fetch builds one on the pool it shares."""
+    async with net.client(ccfg["timeout"]) as http:
+        yield Client(http, net.Gates(ccfg["workers"], ccfg["retries"], {}), ccfg["retries"],
+                     ccfg["timeout"])
+
+
+async def detect_url(ccfg, url):
+    """detect() with a client of its own: (ats, slug, open postings) or None."""
+    async with open_client(ccfg) as client:
+        return await detect(client, url)
 
 
 JSON = {"Accept": "application/json"}
@@ -329,6 +377,52 @@ def worth_keeping(job, cfg, homes):
     return False
 
 
+# ------------------------------------------------------------- the board cache
+# Greenhouse, Lever, Ashby, Personio and Teamtailor list a whole board in one
+# GET and answer a repeat with 304 Not Modified when nothing changed (checked
+# against live boards, Dec 2026). The parsed listing is kept here with the
+# validators, so an unchanged board costs one empty response and no parsing.
+# Recruitee, Workable and BambooHR send no validator; Workday and SmartRecruiters
+# page through POSTs or per-posting detail calls, so they are always read.
+
+BOARD_CACHE = CACHE / "boards"
+
+
+def board_cache_path(key):
+    return BOARD_CACHE / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
+
+
+async def cached_board(client, key, url, headers, parse):
+    """`parse(response)` for `url`, or what it returned last time when the
+    server says the response has not changed. None when the URL is 404/410.
+
+    `parse` must return something JSON can store. `key` names the board, so a
+    board read through a different URL (Lever's EU API) does not reuse it.
+    """
+    path = board_cache_path(key)
+    entry = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if entry and entry["url"] != url:
+        entry = None
+    sent = dict(headers)
+    if entry and entry.get("etag"):
+        sent["If-None-Match"] = entry["etag"]
+    if entry and entry.get("last_modified"):
+        sent["If-Modified-Since"] = entry["last_modified"]
+    r = await client.request("GET", url, headers=sent)
+    if r is None:
+        return None
+    if r.status_code == 304:
+        if entry is None:
+            raise FetchError("GET %s -> 304 for a request that sent no validator" % url)
+        return entry["parsed"]
+    parsed = parse(r)
+    etag, modified = r.headers.get("etag"), r.headers.get("last-modified")
+    if etag or modified:
+        store.write_atomic(path, json.dumps({"url": url, "etag": etag, "last_modified": modified,
+                                             "parsed": parsed}, ensure_ascii=False))
+    return parsed
+
+
 # --------------------------------------------------------------------- the ATSs
 # Each board reader takes (client, slug, want) and returns (listed, jobs):
 # `listed` is every posting id on the board, which is how a posting that has
@@ -347,17 +441,18 @@ def greenhouse_posting(slug, j):
                    htmllib.unescape(j.get("content") or ""), "", "")
 
 
-def greenhouse(client, slug, want):
-    data = client.json("https://boards-api.greenhouse.io/v1/boards/%s/jobs?content=true" % slug,
-                       JSON)
-    if data is None:
+async def greenhouse(client, slug, want):
+    url = "https://boards-api.greenhouse.io/v1/boards/%s/jobs?content=true" % slug
+    jobs = await cached_board(
+        client, "greenhouse:" + slug, url, JSON,
+        lambda r: [greenhouse_posting(slug, j) for j in parse_json(url, r).get("jobs", [])])
+    if jobs is None:
         raise FetchError("no Greenhouse board called %r" % slug)
-    jobs = [greenhouse_posting(slug, j) for j in data.get("jobs", [])]
     return {j["native"] for j in jobs}, [j for j in jobs if want(j)]
 
 
-def greenhouse_job(client, slug, native):
-    j = client.json("https://boards-api.greenhouse.io/v1/boards/%s/jobs/%s" % (slug, native),
+async def greenhouse_job(client, slug, native):
+    j = await client.json("https://boards-api.greenhouse.io/v1/boards/%s/jobs/%s" % (slug, native),
                     JSON)
     return greenhouse_posting(slug, j) if j else None
 
@@ -379,58 +474,65 @@ def lever_posting(slug, j):
                    LEVER_MODES.get(j.get("workplaceType") or "", ""), cats.get("commitment", ""))
 
 
-def lever_get(client, path):
+async def lever_get(client, path):
     """Lever hosts EU customers on a separate API, and each 404s the other's."""
     for api in LEVER_APIS:
-        data = client.json(api + path, JSON)
+        data = await client.json(api + path, JSON)
         if data is not None:
             return data
     return None
 
 
-def lever(client, slug, want):
-    data = lever_get(client, "/v0/postings/%s?mode=json" % slug)
-    if data is None:
-        raise FetchError("no Lever board called %r" % slug)
-    jobs = [lever_posting(slug, j) for j in data]
-    return {j["native"] for j in jobs}, [j for j in jobs if want(j)]
+async def lever(client, slug, want):
+    for api in LEVER_APIS:
+        url = api + "/v0/postings/%s?mode=json" % slug
+        jobs = await cached_board(client, "lever:" + slug, url, JSON,
+                                  lambda r: [lever_posting(slug, j) for j in parse_json(url, r)])
+        if jobs is not None:
+            return {j["native"] for j in jobs}, [j for j in jobs if want(j)]
+    raise FetchError("no Lever board called %r" % slug)
 
 
-def lever_job(client, slug, native):
-    j = lever_get(client, "/v0/postings/%s/%s" % (slug, native))
+async def lever_job(client, slug, native):
+    j = await lever_get(client, "/v0/postings/%s/%s" % (slug, native))
     return lever_posting(slug, j) if j else None
 
 
 ASHBY_MODES = {"Remote": "remote", "Hybrid": "hybrid", "OnSite": "onsite"}
 
 
-def ashby(client, slug, want):
-    data = client.json("https://api.ashbyhq.com/posting-api/job-board/%s?includeCompensation=true"
-                       % quote(unquote(slug)), JSON)
-    if data is None:
-        raise FetchError("no Ashby board called %r" % slug)
-    listed, out = set(), []
+def ashby_parse(slug, data):
+    """{"listed": [...], "jobs": [...]}, every listed posting with its description."""
+    listed, jobs = [], []
     for j in data.get("jobs", []):
         if j.get("isListed") is False:
             continue
-        listed.add(j["id"])
+        listed.append(j["id"])
         seconds = [s.get("location", "") if isinstance(s, dict) else str(s)
                    for s in j.get("secondaryLocations") or []]
         country = (((j.get("address") or {}).get("postalAddress") or {})
                    .get("addressCountry", ""))
         mode = ASHBY_MODES.get(j.get("workplaceType") or "",
                                "remote" if j.get("isRemote") else "")
-        job = posting("ashby", slug, j["id"], "", j.get("title", ""),
-                      places(j.get("location", ""), *seconds, country), j.get("jobUrl", ""),
-                      j.get("publishedAt"), j.get("descriptionHtml", ""), mode,
-                      j.get("employmentType", ""))
-        if want(job):
-            out.append(job)
-    return listed, out
+        jobs.append(posting("ashby", slug, j["id"], "", j.get("title", ""),
+                            places(j.get("location", ""), *seconds, country), j.get("jobUrl", ""),
+                            j.get("publishedAt"), j.get("descriptionHtml", ""), mode,
+                            j.get("employmentType", "")))
+    return {"listed": listed, "jobs": jobs}
 
 
-def recruitee(client, slug, want):
-    data = client.json("https://%s.recruitee.com/api/offers/" % slug, JSON)
+async def ashby(client, slug, want):
+    url = ("https://api.ashbyhq.com/posting-api/job-board/%s?includeCompensation=true"
+           % quote(unquote(slug)))
+    got = await cached_board(client, "ashby:" + slug, url, JSON,
+                             lambda r: ashby_parse(slug, parse_json(url, r)))
+    if got is None:
+        raise FetchError("no Ashby board called %r" % slug)
+    return set(got["listed"]), [j for j in got["jobs"] if want(j)]
+
+
+async def recruitee(client, slug, want):
+    data = await client.json("https://%s.recruitee.com/api/offers/" % slug, JSON)
     if data is None:
         raise FetchError("no Recruitee board called %r" % slug)
     listed, out = set(), []
@@ -451,78 +553,100 @@ TT = "{https://teamtailor.com/locations}"
 TT_MODES = {"fully": "remote", "hybrid": "hybrid", "none": "onsite"}
 
 
-def teamtailor(client, slug, want):
+def teamtailor_page(slug, base, r):
+    """{"items": n, "listed": [...], "jobs": [...]} for one page of the RSS feed."""
+    try:
+        root = etree.fromstring(r.content)
+    except etree.XMLSyntaxError as e:
+        raise FetchError("%s/jobs.rss is not RSS: %s" % (base, e))
+    company = root.findtext("./channel/title") or ""
+    items = root.findall("./channel/item")
+    listed, jobs = [], []
+    for it in items:
+        native = it.findtext("guid") or it.findtext("link")
+        listed.append(native)
+        where = [places(loc.findtext(TT + "city"), loc.findtext(TT + "country"))
+                 or loc.findtext(TT + "name") for loc in it.iter(TT + "location")]
+        jobs.append(posting("teamtailor", slug, native, company, it.findtext("title"),
+                            places(*where), it.findtext("link"), it.findtext("pubDate"),
+                            it.findtext("description") or "",
+                            TT_MODES.get(it.findtext("remoteStatus") or "", ""), ""))
+    return {"items": len(items), "listed": listed, "jobs": jobs}
+
+
+async def teamtailor(client, slug, want):
     """Teamtailor's public feed is RSS. `slug` is the subdomain, or the whole
-    host for a career site on the company's own domain."""
+    host for a career site on the company's own domain. Only the first page
+    goes through the board cache; a later page is read whenever it exists."""
     base = "https://" + (slug if "." in slug else slug + ".teamtailor.com")
     listed, out, offset = set(), [], 0
     while True:
-        r = client.request("GET", "%s/jobs.rss?per_page=100&offset=%d" % (base, offset))
-        if r is None:
+        url = "%s/jobs.rss?per_page=100&offset=%d" % (base, offset)
+        parse = lambda r: teamtailor_page(slug, base, r)
+        if offset == 0:
+            page = await cached_board(client, "teamtailor:" + slug, url, {}, parse)
+        else:
+            r = await client.request("GET", url)
+            page = None if r is None else parse(r)
+        if page is None:
             raise FetchError("no Teamtailor feed at %s" % base)
-        try:
-            root = etree.fromstring(r.content)
-        except etree.XMLSyntaxError as e:
-            raise FetchError("%s/jobs.rss is not RSS: %s" % (base, e))
-        company = root.findtext("./channel/title") or ""
-        items = root.findall("./channel/item")
         fresh = 0
-        for it in items:
-            native = it.findtext("guid") or it.findtext("link")
+        for native, job in zip(page["listed"], page["jobs"]):
             if native in listed:
                 continue
             fresh += 1
             listed.add(native)
-            where = [places(loc.findtext(TT + "city"), loc.findtext(TT + "country"))
-                     or loc.findtext(TT + "name") for loc in it.iter(TT + "location")]
-            job = posting("teamtailor", slug, native, company, it.findtext("title"),
-                          places(*where), it.findtext("link"), it.findtext("pubDate"),
-                          it.findtext("description") or "",
-                          TT_MODES.get(it.findtext("remoteStatus") or "", ""), "")
             if want(job):
                 out.append(job)
         # Stop on a short page, or when the feed ignores offset and repeats itself.
-        if len(items) < 100 or not fresh:
+        if page["items"] < 100 or not fresh:
             return listed, out
         offset += 100
 
 
-def personio(client, slug, want):
-    r = client.request("GET", "https://%s.jobs.personio.de/xml?language=en" % slug)
+def personio_parse(slug, r):
     # An unknown subdomain redirects to personio.com's marketing site.
-    if r is None or "jobs.personio" not in r.url.host:
+    if "jobs.personio" not in r.url.host:
         raise FetchError("no Personio board called %r" % slug)
     try:
         root = etree.fromstring(r.content)
     except etree.XMLSyntaxError as e:
         raise FetchError("Personio %r is not XML: %s" % (slug, e))
-    listed, out = set(), []
+    listed, jobs = [], []
     for p in root.iter("position"):
         native = p.findtext("id")
-        listed.add(native)
+        listed.append(native)
         offices = [p.findtext("office")] + [o.text for o in p.findall("./additionalOffices/office")]
         markup = "".join("<h3>%s</h3>%s" % (htmllib.escape(d.findtext("name") or ""),
                                             d.findtext("value") or "")
                          for d in p.findall("./jobDescriptions/jobDescription"))
-        job = posting("personio", slug, native, p.findtext("subcompany") or "",
-                      p.findtext("name"), places(*offices),
-                      "https://%s.jobs.personio.de/job/%s" % (slug, native),
-                      p.findtext("createdAt"), markup, "",
-                      places(p.findtext("employmentType"), p.findtext("schedule")))
-        if want(job):
-            out.append(job)
-    return listed, out
+        jobs.append(posting("personio", slug, native, p.findtext("subcompany") or "",
+                            p.findtext("name"), places(*offices),
+                            "https://%s.jobs.personio.de/job/%s" % (slug, native),
+                            p.findtext("createdAt"), markup, "",
+                            places(p.findtext("employmentType"), p.findtext("schedule"))))
+    return {"listed": listed, "jobs": jobs}
 
 
-def smartrecruiters(client, slug, want):
+async def personio(client, slug, want):
+    url = "https://%s.jobs.personio.de/xml?language=en" % slug
+    got = await cached_board(client, "personio:" + slug, url, {},
+                             lambda r: personio_parse(slug, r))
+    if got is None:
+        raise FetchError("no Personio board called %r" % slug)
+    return set(got["listed"]), [j for j in got["jobs"] if want(j)]
+
+
+async def smartrecruiters(client, slug, want):
     """The list call has no descriptions; each kept posting costs one more."""
     listed, out, offset = set(), [], 0
     while True:
-        data = client.json("https://api.smartrecruiters.com/v1/companies/%s/postings"
+        data = await client.json("https://api.smartrecruiters.com/v1/companies/%s/postings"
                            "?limit=100&offset=%d" % (slug, offset), JSON)
         if data is None:
             raise FetchError("no SmartRecruiters company called %r" % slug)
         content = data.get("content") or []
+        kept = []
         for p in content:
             listed.add(p["id"])
             loc = p.get("location") or {}
@@ -534,9 +658,11 @@ def smartrecruiters(client, slug, want):
                           "https://jobs.smartrecruiters.com/%s/%s" % (slug, p["id"]),
                           p.get("releasedDate"), "", mode,
                           (p.get("typeOfEmployment") or {}).get("label", ""))
-            if not want(job):
-                continue
-            detail = client.json(p["ref"], JSON) if p.get("ref") else None
+            if want(job):
+                kept.append((job, p.get("ref")))
+        details = await asyncio.gather(*(client.json(ref, JSON) if ref else none()
+                                         for _, ref in kept))
+        for (job, _), detail in zip(kept, details):
             sections = ((detail or {}).get("jobAd") or {}).get("sections") or {}
             markup = "".join("<h3>%s</h3>%s" % (htmllib.escape(s.get("title") or ""),
                                                 s.get("text") or "")
@@ -547,8 +673,13 @@ def smartrecruiters(client, slug, want):
             return listed, out
 
 
-def workable(client, slug, want):
-    data = client.json("https://apply.workable.com/api/v1/widget/accounts/%s?details=true"
+async def none():
+    """An awaitable None, for a gather slot that needs no request."""
+    return None
+
+
+async def workable(client, slug, want):
+    data = await client.json("https://apply.workable.com/api/v1/widget/accounts/%s?details=true"
                        % slug, JSON)
     if data is None:
         raise FetchError("no Workable account called %r" % slug)
@@ -586,10 +717,10 @@ WORKDAY_MODES = {"fully remote": "remote", "remote": "remote", "hybrid": "hybrid
                  "on-site": "onsite", "onsite": "onsite", "on site": "onsite"}
 
 
-def workday_job(client, slug, path):
+async def workday_job(client, slug, path):
     """One posting's detail. `path` is its externalPath, '/job/City/Title_JR1'."""
     host, tenant, site = workday_parts(slug)
-    data = client.json("%s/wday/cxs/%s/%s%s" % (host, tenant, site, path), JSON)
+    data = await client.json("%s/wday/cxs/%s/%s%s" % (host, tenant, site, path), JSON)
     if data is None:
         return None
     info = data.get("jobPostingInfo") or {}
@@ -604,13 +735,19 @@ def workday_job(client, slug, path):
                    info.get("timeType", ""))
 
 
+async def workday_whole(client, slug, want):
+    """(listed, jobs) for the whole board, as the other readers return."""
+    listed, out, _ = await workday(client, slug, want, [])
+    return listed, out
+
+
 # Above this many postings a Workday board is read for your countries only.
 WORKDAY_BIG = 200
 
 
-def workday_page(client, slug, facets, offset):
+async def workday_page(client, slug, facets, offset):
     host, tenant, site = workday_parts(slug)
-    r = client.request("POST", "%s/wday/cxs/%s/%s/jobs" % (host, tenant, site),
+    r = await client.request("POST", "%s/wday/cxs/%s/%s/jobs" % (host, tenant, site),
                        json={"appliedFacets": facets, "limit": 20, "offset": offset,
                              "searchText": ""}, headers=JSON)
     if r is None:
@@ -645,7 +782,7 @@ def country_facet(facets, countries):
     return {}
 
 
-def workday(client, slug, want, countries):
+async def workday(client, slug, want, countries):
     """(listed, jobs, partial). Workday's list call is a POST, 20 at a time,
     and stops at 2,000 results; each kept posting costs a detail request.
 
@@ -653,17 +790,18 @@ def workday(client, slug, want, countries):
     facet instead, which is ~100 postings and actually reaches the end. That
     listing is `partial`: it says nothing about postings elsewhere.
     """
-    first = workday_page(client, slug, {}, 0)
+    first = await workday_page(client, slug, {}, 0)
     total = first.get("total", 0)
     facets = (country_facet(first.get("facets") or [], countries)
               if total > WORKDAY_BIG else {})
     if facets:
-        first = workday_page(client, slug, facets, 0)
+        first = await workday_page(client, slug, facets, 0)
         total = first.get("total", 0)
     host, tenant, site = workday_parts(slug)
     listed, out, offset, data = set(), [], 0, first
     while True:
         posts = data.get("jobPostings") or []
+        paths = []
         for p in posts:
             path = p.get("externalPath", "")
             listed.add(workday_native(path))
@@ -671,9 +809,10 @@ def workday(client, slug, want, countries):
                            p.get("title", ""), p.get("locationsText", ""),
                            "%s/%s%s" % (host, site, path), "", "", "", "")
             if want(stub):
-                job = workday_job(client, slug, path)
-                if job:
-                    out.append(job)
+                paths.append(path)
+        # A page's details at once; the host's gate caps how many really are.
+        got = await asyncio.gather(*(workday_job(client, slug, path) for path in paths))
+        out.extend(job for job in got if job)
         offset += 20
         # Only the first page carries the real total; later pages say 0.
         if not posts or offset >= min(total, 2000):
@@ -682,11 +821,11 @@ def workday(client, slug, want, countries):
                       % (slug, total), file=sys.stderr)
             # Past 2,000 the listing is incomplete too, so it cannot close anything.
             return listed, out, bool(facets) or total > 2000
-        data = workday_page(client, slug, facets, offset)
+        data = await workday_page(client, slug, facets, offset)
 
 
-def bamboohr_job(client, slug, native):
-    data = client.json("https://%s.bamboohr.com/careers/%s/detail" % (slug, native), JSON)
+async def bamboohr_job(client, slug, native):
+    data = await client.json("https://%s.bamboohr.com/careers/%s/detail" % (slug, native), JSON)
     o = ((data or {}).get("result") or {}).get("jobOpening")
     if not o:
         return None
@@ -700,12 +839,12 @@ def bamboohr_job(client, slug, native):
                    "remote" if remote else "", o.get("employmentStatusLabel", ""))
 
 
-def bamboohr(client, slug, want):
-    r = client.request("GET", "https://%s.bamboohr.com/careers/list" % slug, headers=JSON)
+async def bamboohr(client, slug, want):
+    r = await client.request("GET", "https://%s.bamboohr.com/careers/list" % slug, headers=JSON)
     # An unknown subdomain redirects to bamboohr.com.
     if r is None or not r.url.host.startswith(slug + "."):
         raise FetchError("no BambooHR board called %r" % slug)
-    listed, out = set(), []
+    listed, wanted = set(), []
     for o in r.json().get("result", []):
         native = str(o["id"])
         listed.add(native)
@@ -714,10 +853,9 @@ def bamboohr(client, slug, want):
                        places(loc.get("city"), loc.get("state")), "", "", "",
                        "remote" if o.get("isRemote") else "", "")
         if want(stub):
-            job = bamboohr_job(client, slug, native)
-            if job:
-                out.append(job)
-    return listed, out
+            wanted.append(native)
+    got = await asyncio.gather(*(bamboohr_job(client, slug, n) for n in wanted))
+    return listed, [job for job in got if job]
 
 
 # Career pages that run on no ATS above. Sites publish schema.org JobPosting
@@ -790,10 +928,10 @@ def ld_posting(slug, page_url, p):
                    "remote" if remote else "", ld_text(p.get("employmentType")))
 
 
-def jsonld(client, slug, want):
+async def jsonld(client, slug, want):
     """`slug` is the careers page URL. Reads JobPosting markup on the page
     itself, then on up to 40 job-looking links from it on the same site."""
-    r = client.request("GET", slug)
+    r = await client.request("GET", slug)
     if r is None:
         raise FetchError("careers page %s is gone" % slug)
     pages = [(str(r.url), r.text)]
@@ -804,14 +942,17 @@ def jsonld(client, slug, want):
         if (urlparse(url).hostname == host and JOB_LINK.search(urlparse(url).path)
                 and url.rstrip("/") != str(r.url).rstrip("/") and url not in links):
             links.append(url)
-    for url in links[:MAX_JOB_PAGES]:
+    async def page(url):
         try:
-            page = client.request("GET", url)
+            return await client.request("GET", url)
         except FetchError as e:
             print("    ! %s" % e, file=sys.stderr)
-            continue
-        if page is not None:
-            pages.append((url, page.text))
+            return None
+
+    links = links[:MAX_JOB_PAGES]
+    for url, got in zip(links, await asyncio.gather(*(page(u) for u in links))):
+        if got is not None:
+            pages.append((url, got.text))
     listed, out = set(), []
     for url, text in pages:
         for p in jobpostings(text):
@@ -829,7 +970,7 @@ BOARDS = {
     "teamtailor": teamtailor, "personio": personio, "smartrecruiters": smartrecruiters,
     "workable": workable, "bamboohr": bamboohr, "jsonld": jsonld,
     # The whole board: verify() and anything else that is not filtering by place.
-    "workday": lambda client, slug, want: workday(client, slug, want, [])[:2],
+    "workday": lambda client, slug, want: workday_whole(client, slug, want),
 }
 
 
@@ -875,23 +1016,23 @@ def slugs_in(text):
     return [k for k, _ in seen.most_common()]
 
 
-def verify(client, ats, slug):
+async def verify(client, ats, slug):
     """How many postings the board lists, or None if it is not a working board."""
     try:
         if ats == "workday":
             # Paging a Workday board is up to 100 requests; the first page says.
             host, tenant, site = workday_parts(slug)
-            r = client.request("POST", "%s/wday/cxs/%s/%s/jobs" % (host, tenant, site),
+            r = await client.request("POST", "%s/wday/cxs/%s/%s/jobs" % (host, tenant, site),
                                json={"appliedFacets": {}, "limit": 1, "offset": 0,
                                      "searchText": ""}, headers=JSON)
             return None if r is None else r.json().get("total", 0)
-        listed, _ = BOARDS[ats](client, slug, lambda j: False)
+        listed, _ = await BOARDS[ats](client, slug, lambda j: False)
     except FEED_ERRORS:
         return None
     return len(listed)
 
 
-def detect(client, url):
+async def detect(client, url):
     """Which board a careers URL runs on: (ats, slug, open postings) or None.
 
     Tries, in order: the URL itself; wherever it redirects; ATS links and
@@ -899,25 +1040,25 @@ def detect(client, url):
     finally JobPosting markup, read as a 'jsonld' board.
     """
     for ats, slug in slugs_in(url)[:1]:
-        n = verify(client, ats, slug)
+        n = await verify(client, ats, slug)
         if n is not None:
             return ats, slug, n
     try:
-        r = client.request("GET", url)
+        r = await client.request("GET", url)
     except FetchError as e:
         print("    ! %s" % e, file=sys.stderr)
         return None
     if r is None:
         return None
     for ats, slug in slugs_in(str(r.url))[:1] + slugs_in(r.text)[:3]:
-        n = verify(client, ats, slug)
+        n = await verify(client, ats, slug)
         if n is not None:
             return ats, slug, n
     if "teamtailor" in r.text:
-        n = verify(client, "teamtailor", r.url.host)
+        n = await verify(client, "teamtailor", r.url.host)
         if n is not None:
             return "teamtailor", r.url.host, n
-    n = verify(client, "jsonld", str(r.url))
+    n = await verify(client, "jsonld", str(r.url))
     if n:
         return "jsonld", str(r.url), n
     return None
@@ -998,9 +1139,9 @@ def dataset_stub(rec):
     return job
 
 
-def dataset_chunks(client, workers):
-    """Paths of today's dump on disk, downloading it only when it has changed."""
-    manifest = client.json(DATASET + "/jobs_manifest.json", JSON)
+async def dataset_chunks(client):
+    """(paths of today's dump on disk, its manifest), downloading only when it changed."""
+    manifest = await client.json(DATASET + "/jobs_manifest.json", JSON)
     if not manifest or not manifest.get("chunks"):
         raise FetchError("the dataset manifest is missing or empty: %r" % manifest)
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -1014,16 +1155,16 @@ def dataset_chunks(client, workers):
     print("  downloading the career-site dataset (%s jobs, %d files)"
           % (manifest.get("totalJobs", "?"), len(names)), flush=True)
 
-    def fetch(name):
-        r = client.request("GET", "%s/%s?v=%s" % (DATASET, name, quote(manifest["last_updated"])))
+    async def fetch(name):
+        r = await client.request("GET", "%s/%s?v=%s" % (DATASET, name,
+                                                       quote(manifest["last_updated"])))
         if r is None:
             raise FetchError("dataset file %s is missing" % name)
         tmp = CACHE / (name + ".part")
         tmp.write_bytes(r.content)
         tmp.replace(CACHE / name)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(fetch, names))
+    await asyncio.gather(*(fetch(n) for n in names))
     for old in CACHE.glob("jobs_chunk_*.json.gz"):
         if old.name not in names:
             old.unlink()
@@ -1031,28 +1172,107 @@ def dataset_chunks(client, workers):
     return paths, manifest
 
 
-def dataset(client, cfg, homes, watch):
+async def local_chunks(client):
+    """The dump already on disk, without asking whether a newer one exists."""
+    stamp = CACHE / "manifest.json"
+    if not stamp.exists():
+        raise FetchError("no dataset on disk yet; a full fetch downloads it")
+    manifest = json.loads(stamp.read_text(encoding="utf-8"))
+    paths = [CACHE / n for n in manifest["chunks"]]
+    missing = [p.name for p in paths if not p.exists()]
+    if missing:
+        raise FetchError("dataset files missing on disk: %s" % ", ".join(missing))
+    return paths, manifest
+
+
+def scan_chunk(path, title_include, title_terms, homes, watch):
+    """(candidates, watched URLs present, skipped per ATS) for one dump file.
+
+    Runs in a worker process: json.loads holds the GIL, so threads would scan
+    the 29 files one after another. Takes plain values, not cfg, so the
+    arguments pickle small.
+    """
+    cfg = {"careers": {"title_include": title_include}, "reject": {"title_terms": title_terms}}
+    cands, seen, skipped = [], [], Counter()
+    for rec in json.loads(gzip.decompress(path.read_bytes())):
+        url = rec.get("url")
+        if (url or "").lower() in watch:
+            seen.append(url.lower())
+        # Agencies reposting other companies' roles (the dump flags them):
+        # the same opening, one step removed from the employer.
+        if rec.get("is_recruiter"):
+            continue
+        if not title_ok(rec.get("title", ""), cfg):
+            continue
+        if place(rec.get("location", ""), homes) in (None, "multi"):
+            continue
+        job = dataset_stub(rec)
+        if job is None:
+            skipped[rec.get("ats", "?")] += 1
+            continue
+        cands.append(job)
+    return cands, seen, dict(skipped)
+
+
+# What a scan of one day's dump found, so a second run that day skips the 1.4M
+# records. Keyed by everything the scan reads: the dump's date, the title
+# filters and the home places.
+FILTERED = CACHE / "filtered.json"
+# Worker processes for a fresh scan. Each holds a decoded 11 MB file as Python
+# objects, ~150 MB, and the scan can overlap a loaded Ollama model; the machine
+# this was tuned on had 1.4 GB free. Four already makes the scan I/O-bound.
+SCAN_PROCESSES = 4
+
+
+def filter_key(manifest, cfg, homes):
+    return hashlib.sha1(json.dumps([
+        manifest["last_updated"], cfg["careers"]["title_include"],
+        cfg["reject"]["title_terms"], homes]).encode()).hexdigest()
+
+
+def cached_scan(key, watch):
+    """(cands, seen, skipped) from the last scan, or None when it cannot answer.
+
+    `seen` is which watched URLs the dump lists. The cache knows that for every
+    URL that was watched when it was made, and every candidate is in the dump
+    by definition. A watched URL that is neither needs a real scan.
+    """
+    if not FILTERED.exists():
+        return None
+    got = json.loads(FILTERED.read_text(encoding="utf-8"))
+    if got["key"] != key:
+        return None
+    checked, listed = set(got["checked"]), {c["url"].lower() for c in got["cands"]}
+    if not watch <= checked | listed:
+        return None
+    seen = (watch & set(got["seen"])) | ((watch - checked) & listed)
+    return got["cands"], seen, Counter(got["skipped"])
+
+
+async def dataset(client, cfg, homes, watch, chunks):
     """(candidates worth a live check, which `watch` URLs are still listed)."""
-    paths, manifest = dataset_chunks(client, cfg["careers"]["workers"])
-    cands, seen, skipped = [], set(), Counter()
-    for path in paths:
-        for rec in json.loads(gzip.decompress(path.read_bytes())):
-            url = rec.get("url")
-            if (url or "").lower() in watch:
-                seen.add(url.lower())
-            # Agencies reposting other companies' roles (the dump flags them):
-            # the same opening, one step removed from the employer.
-            if rec.get("is_recruiter"):
-                continue
-            if not title_ok(rec.get("title", ""), cfg):
-                continue
-            if place(rec.get("location", ""), homes) in (None, "multi"):
-                continue
-            job = dataset_stub(rec)
-            if job is None:
-                skipped[rec.get("ats", "?")] += 1
-                continue
-            cands.append(job)
+    with scout.timed("dataset manifest/download"):
+        paths, manifest = await chunks(client)
+    key = filter_key(manifest, cfg, homes)
+    with scout.timed("dataset scan"):
+        hit = cached_scan(key, watch)
+        if hit:
+            cands, seen, skipped = hit
+            print("  dataset: reusing today's scan", flush=True)
+        else:
+            loop = asyncio.get_running_loop()
+            with ProcessPoolExecutor(max_workers=SCAN_PROCESSES) as pool:
+                parts = await asyncio.gather(*(loop.run_in_executor(
+                    pool, scan_chunk, path, cfg["careers"]["title_include"],
+                    cfg["reject"]["title_terms"], homes, watch) for path in paths))
+            cands, seen, skipped = [], set(), Counter()
+            for c, s, k in parts:      # in file order, as the sequential scan was
+                cands.extend(c)
+                seen.update(s)
+                skipped.update(k)
+            store.write_atomic(FILTERED, json.dumps({
+                "key": key, "cands": cands, "checked": sorted(watch), "seen": sorted(seen),
+                "skipped": skipped}, ensure_ascii=False))
     print("  dataset of %s: %d postings in reach%s" % (
         manifest["last_updated"][:10], len(cands),
         "" if not skipped else " (%s skipped: no live feed)" % ", ".join(
@@ -1060,31 +1280,28 @@ def dataset(client, cfg, homes, watch):
     return cands, seen
 
 
-def confirm(client, board, stubs):
+async def confirm(client, board, stubs):
     """Re-read dataset postings live from their ATS. A posting that has closed
     since the dump comes back None and is dropped."""
     ats, slug = board.split(":", 1)
     if ats == "ashby":
         wanted = {s["native"] for s in stubs}
-        return ashby(client, slug, lambda j: j["native"] in wanted)[1]
-    live = []
-    for s in stubs:
+        return (await ashby(client, slug, lambda j: j["native"] in wanted))[1]
+    def one(s):
         if ats == "greenhouse":
-            job = greenhouse_job(client, slug, s["native"])
-        elif ats == "lever":
-            job = lever_job(client, slug, s["native"])
-        elif ats == "workday":
-            job = workday_job(client, slug, s["path"])
-        else:
-            job = bamboohr_job(client, slug, s["native"])
-        if job:
-            live.append(job)
-    return live
+            return greenhouse_job(client, slug, s["native"])
+        if ats == "lever":
+            return lever_job(client, slug, s["native"])
+        if ats == "workday":
+            return workday_job(client, slug, s["path"])
+        return bamboohr_job(client, slug, s["native"])
+
+    return [job for job in await asyncio.gather(*(one(s) for s in stubs)) if job]
 
 
 # ---------------------------------------------------------------------- collect
 
-def read_board(client, company, cfg, homes):
+async def read_board(client, company, cfg, homes):
     """(ok, listed ids, kept jobs, partial) for one companies.yaml entry.
 
     `partial` means the listing only covered your countries (a big Workday
@@ -1097,12 +1314,12 @@ def read_board(client, company, cfg, homes):
     want = lambda j: worth_detail(j, cfg, homes)
     try:
         if ats == "workday":
-            listed, got, partial = workday(client, slug, want,
+            listed, got, partial = await workday(client, slug, want,
                                            cfg["reject"].get("commutable_countries") or [])
         else:
             # A careers page is read through at most 40 of its links, and a
             # failed one is skipped: what it lists is a sample, not the board.
-            (listed, got), partial = BOARDS[ats](client, slug, want), ats == "jsonld"
+            (listed, got), partial = await BOARDS[ats](client, slug, want), ats == "jsonld"
     except FEED_ERRORS as e:
         print("    ! %s: %s: %s" % (company.get("name", slug), type(e).__name__, e),
               file=sys.stderr)
@@ -1113,54 +1330,81 @@ def read_board(client, company, cfg, homes):
     return True, listed, [j for j in got if worth_keeping(j, cfg, homes)], partial
 
 
-def collect(cfg, jobs):
+def closed_on_board(jobs, board, listed, partial, homes):
+    """Ids of cached postings from `board` that a successful read did not list.
+
+    A `partial` listing (a big Workday board read for your countries only) can
+    only close postings in your countries: one elsewhere was never asked for.
+    """
+    return {jid for jid, j in jobs.items()
+            if (j.get("board") or "").lower() == board.lower()
+            and j.get("native") not in listed
+            and (not partial or place(j.get("location", ""), homes) == "home")}
+
+
+async def collect(client, cfg, jobs, on_found, chunks):
     """Everything on the career sites worth scoring. Returns (found, gone).
 
     `found` is {id: job} in store.merge's shape. `gone` is the ids of cached
     career-site postings that are no longer listed: their board was read
     successfully this run and they were not on it, or the dump no longer has
     them. A board that failed to load closes nothing.
+
+    `chunks(client)` gives the dataset files: dataset_chunks fetches today's,
+    local_chunks uses what is already on disk.
+
+    `on_found(batch)` gets each board's and each confirmed dataset board's
+    postings as they arrive, so they can be used before the rest are read.
+    `jobs` is read, never changed, and must not change during the call.
+
+    The boards and the dataset scan run side by side. The live confirm waits
+    for both, because it skips postings a board already returned: starting it
+    early would change which of them the `max_new` cap keeps.
     """
     ccfg = cfg["careers"]
-    client = Client(ccfg)
     homes = home_terms(cfg)
     found, gone = {}, set()
-    lock = threading.Lock()
 
-    companies = load_companies()
-    if companies:
-        print("  career sites: reading %d boards" % len(companies), flush=True)
-        done = 0
-
-        def one(company):
-            nonlocal done
-            result = read_board(client, company, cfg, homes)
-            with lock:
-                done += 1
-                print("    [%d/%d] %s: %d kept" % (done, len(companies),
-                                                   company.get("name") or company["slug"],
-                                                   len(result[2])), flush=True)
-            return result
-
-        with ThreadPoolExecutor(max_workers=ccfg["workers"]) as pool:
-            results = list(pool.map(one, companies))
-        for company, (ok, listed, got, partial) in zip(companies, results):
-            if not ok:
-                continue
-            board = "%s:%s" % (company["ats"], company["slug"])
-            found.update((j["id"], j) for j in got)
-            gone |= {jid for jid, j in jobs.items()
-                     if (j.get("board") or "").lower() == board.lower()
-                     and j.get("native") not in listed
-                     and (not partial or place(j.get("location", ""), homes) == "home")}
-
+    scan = None
     if ccfg["dataset"]:
         # Matched on the dump's own URL, which is not always the URL the live
         # feed gives (Workday's externalUrl keeps the site's case; the dump
         # lowercases it), so compare case-insensitively.
         watch = {dump_url(j) for j in jobs.values() if j.get("via") == "dataset"}
+        scan = asyncio.create_task(dataset(client, cfg, homes, watch, chunks))
+
+    # Boards read at once, as the old thread pool had it. Hosts are capped by
+    # their gates, but every board in flight also holds connections in the
+    # shared pool, and too many queued there time out as failed boards.
+    width = asyncio.Semaphore(ccfg["workers"])
+    companies = load_companies()
+    if companies:
+        print("  career sites: reading %d boards" % len(companies), flush=True)
+        done = 0
+
+        async def one(company):
+            nonlocal done
+            async with width:
+                ok, listed, got, partial = await read_board(client, company, cfg, homes)
+            done += 1
+            print("    [%d/%d] %s: %d kept" % (done, len(companies),
+                                               company.get("name") or company["slug"],
+                                               len(got)), flush=True)
+            if ok:
+                found.update((j["id"], j) for j in got)
+                on_found(got)
+            return ok, listed, partial
+
+        with scout.timed("careers boards (%d)" % len(companies)):
+            results = await asyncio.gather(*(one(c) for c in companies))
+        for company, (ok, listed, partial) in zip(companies, results):
+            if ok:
+                board = "%s:%s" % (company["ats"], company["slug"])
+                gone |= closed_on_board(jobs, board, listed, partial, homes)
+
+    if scan:
         try:
-            cands, seen = dataset(client, cfg, homes, watch)
+            cands, seen = await scan
         except FetchError as e:
             print("  ! dataset unavailable, skipped: %s" % e, file=sys.stderr)
         else:
@@ -1180,26 +1424,25 @@ def collect(cfg, jobs):
                   flush=True)
             done, kept = 0, 0
 
-            def check(item):
+            async def check(board, stubs):
                 nonlocal done, kept
-                board, stubs = item
                 try:
-                    live = confirm(client, board, stubs)
+                    async with width:
+                        live = await confirm(client, board, stubs)
                 except FEED_ERRORS as e:
                     print("    ! %s: %s: %s" % (board, type(e).__name__, e), file=sys.stderr)
                     live = []
                 urls = {s["id"]: s["url"] for s in stubs}
                 live = [dict(j, via="dataset", dataset_url=urls.get(j["id"], ""))
                         for j in live if worth_keeping(j, cfg, homes)]
-                with lock:
-                    done += len(stubs)
-                    kept += len(live)
-                    print("    confirmed %d/%d, %d kept" % (done, len(new), kept), flush=True)
-                return live
+                done += len(stubs)
+                kept += len(live)
+                print("    confirmed %d/%d, %d kept" % (done, len(new), kept), flush=True)
+                found.update((j["id"], j) for j in live)
+                on_found(live)
 
-            with ThreadPoolExecutor(max_workers=ccfg["workers"]) as pool:
-                for live in pool.map(check, boards.items()):
-                    found.update((j["id"], j) for j in live)
+            with scout.timed("dataset confirm (%d)" % len(new)):
+                await asyncio.gather(*(check(b, st) for b, st in boards.items()))
 
     # Read live this run means open, whatever any other source says.
     return found, gone - set(found)
@@ -1210,10 +1453,10 @@ def collect(cfg, jobs):
 ROW = re.compile(r"^\|\s*\[([^\]]+)\]\(([^)]+)\)\s*(?:\[:rocket:\]\(([^)]+)\))?")
 
 
-def portugal_list(client):
+async def portugal_list(client):
     """(name, careers URL) for every company on marmelo/tech-companies-in-portugal
     that links a careers page. Falls back to the homepage when it has none."""
-    r = client.request("GET", PORTUGAL_LIST)
+    r = await client.request("GET", PORTUGAL_LIST)
     if r is None:
         raise FetchError("the Portugal company list moved: %s" % PORTUGAL_LIST)
     out = []
@@ -1224,28 +1467,30 @@ def portugal_list(client):
     return out
 
 
-def seed(cfg):
+async def seed(cfg):
     """Detect the board behind every company on the Portugal list and add the
     ones that work. Already-listed boards are left alone."""
-    client = Client(cfg["careers"])
-    rows = portugal_list(client)
-    print("  %d companies on the Portugal list" % len(rows), flush=True)
-    done, lock = 0, threading.Lock()
+    async with open_client(cfg["careers"]) as client:
+        rows = await portugal_list(client)
+        print("  %d companies on the Portugal list" % len(rows), flush=True)
+        done = 0
+        # Each detection is several requests to a different site, so the
+        # per-host gates do not bound them; this keeps the old pool's width.
+        width = asyncio.Semaphore(cfg["careers"]["workers"])
 
-    def one(row):
-        nonlocal done
-        name, url = row
-        # LinkedIn company pages are on half the rows; they say nothing here.
-        hit = None if "linkedin.com" in url else detect(client, url)
-        with lock:
+        async def one(row):
+            nonlocal done
+            name, url = row
+            # LinkedIn company pages are on half the rows; they say nothing here.
+            async with width:
+                hit = None if "linkedin.com" in url else await detect(client, url)
             done += 1
             print("    [%d/%d] %s: %s" % (done, len(rows), name,
                                          "%s %s (%d open)" % hit if hit else "no board found"),
                   flush=True)
-        return name, url, hit
+            return name, url, hit
 
-    with ThreadPoolExecutor(max_workers=cfg["careers"]["workers"]) as pool:
-        results = list(pool.map(one, rows))
+        results = await asyncio.gather(*(one(r) for r in rows))
     # Read only now: detection takes minutes, and a board added or removed in
     # Preferences meanwhile must not be undone by a stale copy.
     companies = load_companies()
@@ -1271,7 +1516,7 @@ BOARD_HOSTS = ["boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.e
                "apply.workable.com", "myworkdayjobs.com"]
 
 
-def discover(cfg):
+async def discover(cfg):
     """Find boards with Brave Search and add the new ones to companies.yaml.
 
     Only boards are taken from the results, never postings: each board is then
@@ -1283,14 +1528,17 @@ def discover(cfg):
     if not key:
         sys.exit("discover needs a Brave Search API key in the BRAVE_API_KEY environment "
                  "variable: https://brave.com/search/api/")
-    ccfg = cfg["careers"]
-    client = Client(ccfg)
+    async with open_client(cfg["careers"]) as client:
+        await discover_with(client, cfg["careers"], key)
+
+
+async def discover_with(client, ccfg, key):
     companies = load_companies()
     found = []
     for term in ccfg["discover_terms"]:
         for host in BOARD_HOSTS:
             q = 'site:%s "%s"' % (host, term)
-            data = client.json(BRAVE + "?" + "&".join([
+            data = await client.json(BRAVE + "?" + "&".join([
                 "q=" + quote(q), "count=20",
                 # Past month: boards with recent postings, not long-dead pages.
                 "freshness=pm"]), {"Accept": "application/json", "X-Subscription-Token": key})
@@ -1298,13 +1546,13 @@ def discover(cfg):
             hits = {s for u in urls for s in slugs_in(u)[:1]}
             print("    %s: %d boards" % (q, len(hits)), flush=True)
             found += sorted(hits)
-            time.sleep(1.1)     # the free plan allows one query a second
+            await asyncio.sleep(1.1)     # the free plan allows one query a second
     new = [(a, s) for a, s in dict.fromkeys(found)
            if not any(c["ats"] == a and str(c["slug"]) == s for c in companies)]
     print("  %d new boards; checking they answer" % len(new), flush=True)
     working = []
     for ats, slug in new:
-        n = verify(client, ats, slug)
+        n = await verify(client, ats, slug)
         if n is not None:
             working.append((ats, slug))
             print("    + %s %s (%d open)" % (ats, slug, n), flush=True)
@@ -1335,7 +1583,7 @@ def main():
         sys.exit("searches.yaml has no `careers:` section; see searches.example.yaml")
 
     if args.cmd in ("detect", "add"):
-        hit = detect(Client(cfg["careers"]), args.url)
+        hit = asyncio.run(detect_url(cfg["careers"], args.url))
         if not hit:
             sys.exit("no readable job board found behind %s" % args.url)
         print("%s %s (%d open)" % hit)
@@ -1344,9 +1592,9 @@ def main():
             save_companies(with_company(load_companies(), name, hit[0], hit[1], "manual"))
             print("added %s to companies.yaml" % name)
     elif args.cmd == "seed":
-        seed(cfg)
+        asyncio.run(seed(cfg))
     else:
-        discover(cfg)
+        asyncio.run(discover(cfg))
 
 
 if __name__ == "__main__":

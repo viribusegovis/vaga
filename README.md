@@ -195,7 +195,7 @@ Postings reach it two ways:
   list** does that for every company on
   [marmelo/tech-companies-in-portugal](https://github.com/marmelo/tech-companies-in-portugal).
 - **The dataset**: a daily dump of ~1.4M postings from ~29k boards that
-  [Feashliaa/job-board-aggregator](https://github.com/Feashliaa/job-board-aggregator)
+  [Riley-Dorrington/job-board-aggregator](https://github.com/Riley-Dorrington/job-board-aggregator)
   builds from Common Crawl. Vaga downloads it once a day (~70 MB), keeps titles
   matching `careers.title_include` that are remote-in-Europe, remote with no
   place named, or in a commutable country, and **re-reads every match live from

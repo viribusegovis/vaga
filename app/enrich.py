@@ -15,16 +15,18 @@ Then pull the model named in searches.yaml under `llm.model`.
 """
 
 import argparse
+import asyncio
+import itertools
 import json
+import math
 import re
 import sys
-import threading
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import yaml
 
+import net
 import store
 
 # Job titles are Portuguese, Hungarian, German… and Windows consoles default to
@@ -35,6 +37,15 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 CONFIG = store.CONFIG
+# How long Ollama keeps the model loaded after a call. Longer would save the
+# 17.7s reload between passes, but pins ~5 GB on a machine with little free.
+KEEP_ALIVE = "5m"
+# Seconds between jobs.json writes while results are coming in.
+SAVE_EVERY = 3.0
+# The same for the background reader, which writes only its facts. A fact takes
+# ~30s to produce, so this is about one write per fact, and stopping the
+# reader (a new fetch, Quit) loses at most the read in progress.
+FACTS_SAVE_EVERY = 1.0
 
 # Kept narrow on purpose. Every field is something the scorer or a hard filter
 # actually consumes; anything else is a nicety the model can get wrong for free.
@@ -113,12 +124,14 @@ Description:
 Return JSON only."""
 
 
-def facts(client, cfg, job):
+async def facts(http, cfg, job):
     """Ask the model about one posting. Returns the facts dict, or None."""
     desc = (job.get("description") or "").strip()
     if len(desc) < 120:
         return None     # nothing to read; leave it to the regexes
 
+    # The rules come first and never change between postings, so a model that
+    # can reuse a cached prompt prefix only reads the posting part anew.
     prompt = PROMPT.format(
         title=job.get("title", ""), company=job.get("company", ""),
         location=job.get("location", ""), description=desc[:cfg.get("max_chars", 6000)],
@@ -132,15 +145,17 @@ def facts(client, cfg, job):
         # answering — a 5x slowdown for no accuracy gain on schema-bound
         # extraction. Measured on granite4.2:3b: 21.9s -> 4.1s per description.
         "think": False,
+        "keep_alive": KEEP_ALIVE,
         "options": {"temperature": 0, "num_ctx": cfg.get("num_ctx", 8192)},
     }
     url = cfg.get("host", "http://localhost:11434") + "/api/chat"
+    timeout = cfg.get("timeout", 180)
     try:
-        r = client.post(url, json=body)
+        r = await http.post(url, json=body, timeout=timeout)
         if r.status_code == 400:
             # Model has no thinking mode; the parameter is not accepted.
             body.pop("think")
-            r = client.post(url, json=body)
+            r = await http.post(url, json=body, timeout=timeout)
         r.raise_for_status()
         raw = r.json()["message"]["content"]
     except httpx.HTTPError as e:
@@ -219,6 +234,14 @@ def quoted_in(phrase, description):
     return squash(phrase) in squash(description)
 
 
+# Any word a model could read as remote work, in the languages these postings
+# come in, matched against fold()ed text. Deliberately broad ("tele" also hits
+# "telecom"): a false hit only costs a model read, a miss can lose a job.
+# scout.beyond_rescue rules a posting out only when none of these is there.
+REMOTE_HINT = re.compile(
+    r"\b(remot\w*|tele\w*|anywhere|from home|home[- ]?office|homeoffice|home ?working|"
+    r"hybrid\w*|hibrid\w*|distributed|distan\w*|wfh|virtual\w*|location[- ]independent|"
+    r"mobiles? arbeiten|thuiswerk\w*|zdaln\w*|smart working|work from|flexible location)")
 def check_evidence(facts_out, description):
     """Drop a work_mode the model could not actually quote the posting for.
 
@@ -265,15 +288,9 @@ def sane(out):
     }
 
 
-def available(cfg):
-    """Is Ollama up with the configured model pulled?  (ok, message)"""
-    host = cfg.get("host", "http://localhost:11434")
-    try:
-        r = httpx.get(host + "/api/tags", timeout=3)
-        r.raise_for_status()
-    except httpx.HTTPError:
-        return False, "Ollama not reachable at %s — is it running?" % host
-    names = [m.get("name", "") for m in r.json().get("models", [])]
+def model_ready(cfg, tags):
+    """(ok, message) from Ollama's /api/tags answer: is the configured model pulled?"""
+    names = [m.get("name", "") for m in tags.get("models", [])]
     want = cfg["model"]
     if not any(n == want or n.startswith(want + ":") for n in names):
         return False, "model %r not pulled. Run: ollama pull %s\nHave: %s" % (
@@ -281,73 +298,169 @@ def available(cfg):
     return True, "ok"
 
 
-def settled(job, title_terms):
+def available(cfg):
+    """Is Ollama up with the configured model pulled?  (ok, message)
+
+    Blocking, for the web app's request handlers; a fetch uses available_async.
+    """
+    host = cfg.get("host", "http://localhost:11434")
+    try:
+        r = httpx.get(host + "/api/tags", timeout=3)
+        r.raise_for_status()
+    except httpx.HTTPError:
+        return False, "Ollama not reachable at %s — is it running?" % host
+    return model_ready(cfg, r.json())
+
+
+async def available_async(http, cfg):
+    """available() on the shared async client."""
+    host = cfg.get("host", "http://localhost:11434")
+    try:
+        r = await http.get(host + "/api/tags", timeout=3)
+        r.raise_for_status()
+    except httpx.HTTPError:
+        return False, "Ollama not reachable at %s — is it running?" % host
+    return model_ready(cfg, r.json())
+
+
+def settled(job, rules, commute):
     """Is this posting out whatever the model would say about it?
 
-    Dismissed, closed, or rejected on its title: hard_reject drops these before
-    it reads a single extracted fact, so reading them only spends GPU time —
-    about one read in ten on this cache.
+    Dismissed, closed, rejected on its title, or abroad with no word of remote
+    work for the model to find (scout.beyond_rescue): hard_reject drops these
+    however the facts come out, so reading them only spends GPU time.
     """
     # Imported here: scout imports this module at its top.
     import scout
     if job.get("status") == "dismissed":
         return True
-    return scout.hard_reject(job, {"title_terms": title_terms}) is not None
+    if scout.hard_reject(job, {"title_terms": rules.get("title_terms", [])}) is not None:
+        return True
+    return scout.beyond_rescue(job, rules, commute) is not None
 
 
-def run(jobs, cfg, redo=False, limit=None, save=None):
-    """Enrich cached jobs in place. Returns how many were enriched.
+class Reader:
+    """Reads descriptions with Ollama as they are handed over, best first.
 
-    Sends `workers` descriptions at once. Ollama 0.35 serves one at a time
-    unless OLLAMA_NUM_PARALLEL is raised, so the extra ones just queue; and
-    raising it barely helps on this machine's GPU (measured: 1.08x with 2
-    slots, 1.18x with 3 plus a q8_0 KV cache, the latter with more drift in the
-    answers). `save` is called every few jobs so a long pass shows up in the UI
-    as it goes rather than only at the end.
+    A fetch offers each posting the moment its description arrives, so the
+    model works while the network is still busy instead of after it. The queue
+    is ordered by `rank(job)`, highest first (the regex-only score), so the
+    postings most likely to matter are read and saved first. `workers`
+    descriptions are sent at once. Ollama 0.35 serves one at a time unless
+    OLLAMA_NUM_PARALLEL is raised, so the extra ones just queue; and raising it
+    barely helps on this machine's GPU (measured: 1.08x with 2 slots, 1.18x
+    with 3 plus a q8_0 KV cache, the latter with more drift in the answers).
+
+        reader = Reader(http, cfg, rules, commute, redo, saver, rank)
+        if await reader.start(): ...offer(job)...; await reader.finish()
     """
-    ok, msg = available(cfg)
-    if not ok:
-        print("  skipping LLM pass — " + msg, file=sys.stderr)
-        return 0
 
-    # Re-read here rather than passed in, so a title word added in Preferences
-    # applies to the very next pass.
-    terms = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["reject"].get("title_terms", [])
-    todo = [j for j in jobs.values()
-            if j.get("description") and (redo or not j.get("llm")) and not settled(j, terms)]
-    if limit:
-        todo = todo[:limit]
-    if not todo:
-        return 0
+    def __init__(self, http, cfg, rules, commute, redo, saver, rank):
+        self.http = http
+        self.cfg = cfg
+        self.rules = rules
+        self.commute = commute
+        self.redo = redo
+        self.saver = saver
+        self.rank = rank
+        self.queue = asyncio.PriorityQueue()
+        self.order = itertools.count()
+        self.offered = set()
+        self.total = 0
+        self.done = 0
+        self.calls = 0
+        self.enriched = 0
+        self.read_ids = []
+        self.workers = []
+        self.enabled = False
 
-    workers = max(1, int(cfg.get("workers", 3)))
-    total = len(todo)
-    print("  reading %d descriptions with %s (%d at a time)"
-          % (total, cfg["model"], workers), flush=True)
+    def wants(self, job):
+        return (bool(job.get("description")) and (self.redo or not job.get("llm"))
+                and job["id"] not in self.offered
+                and not settled(job, self.rules, self.commute))
 
-    done = 0
-    lock = threading.Lock()
+    def offer(self, job):
+        """Queue this posting if it needs reading. A no-op when Ollama is off."""
+        if self.enabled and self.wants(job):
+            self.offered.add(job["id"])
+            self.total += 1
+            # The counter breaks ties in arrival order; dicts do not compare.
+            self.queue.put_nowait((-self.rank(job), next(self.order), job))
 
-    def one(job):
-        nonlocal done
-        with httpx.Client(timeout=cfg.get("timeout", 180)) as client:
-            got = facts(client, cfg, job)
-        with lock:
-            done += 1
+    async def start(self):
+        """Check Ollama and start the workers. False, with the reason printed, if it is down."""
+        ok, msg = await available_async(self.http, self.cfg)
+        if not ok:
+            print("  skipping LLM pass — " + msg, file=sys.stderr)
+            return False
+        n = max(1, int(self.cfg.get("workers", 3)))
+        print("  reading descriptions with %s (%d at a time) as they arrive"
+              % (self.cfg["model"], n), flush=True)
+        self.enabled = True
+        self.workers = [asyncio.create_task(self._work()) for _ in range(n)]
+        return True
+
+    async def finish(self):
+        """Read everything offered so far, then stop. Returns how many were enriched."""
+        for _ in self.workers:
+            # Sorts after every real job, so the queue drains first.
+            self.queue.put_nowait((math.inf, next(self.order), None))
+        await asyncio.gather(*self.workers)
+        self.enabled = False
+        return self.enriched
+
+    async def _work(self):
+        while True:
+            _, _, job = await self.queue.get()
+            if job is None:
+                return
+            # Dismissed or closed since it was offered: reading it is wasted.
+            if settled(job, self.rules, self.commute):
+                self.total -= 1
+                continue
+            self.calls += 1
+            got = await facts(self.http, self.cfg, job)
+            self.done += 1
             if got:
                 job["llm"] = got
+                self.enriched += 1
+                self.read_ids.append(job["id"])
+                self.saver.mark()
             # Progress goes to stdout so the web UI can show it live.
-            print("    [%d/%d] %s%s" % (done, total, job.get("title", "?")[:48],
+            print("    [%d/%d] %s%s" % (self.done, self.total, job.get("title", "?")[:48],
                                         "" if got else "  (failed)"), flush=True)
-            if save and done % max(1, workers) == 0:
-                save()
-        return bool(got)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(one, todo))
-    if save:
-        save()
-    return sum(1 for r in results if r)
+
+def config():
+    """searches.yaml, read when a pass starts rather than passed in, so a rule
+    changed in Preferences applies to the very next pass."""
+    return yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+
+
+async def run(jobs, cfg, redo, limit):
+    """Enrich cached jobs that need it, best first. Returns how many were enriched.
+
+    Saves only the facts it reads, merged into jobs.json as it is on disk then
+    (store.save_facts), so it can run beside the web app and a fetch.
+    """
+    import scout
+    full = config()
+    skills = yaml.safe_load(scout.MASTER.read_text(encoding="utf-8"))["skills"]
+    def snapshot():
+        return {jid: jobs[jid]["llm"] for jid in reader.read_ids}
+
+    async with net.client(cfg.get("timeout", 180)) as http, \
+            store.Autosave(snapshot, lambda facts: store.save_facts(store.JOBS, facts),
+                           FACTS_SAVE_EVERY) as saver:
+        reader = Reader(http, cfg, full["reject"], full["scoring"]["commute"], redo, saver,
+                        lambda job: scout.rough_score(job, skills, full))
+        if not await reader.start():
+            return 0
+        for job in jobs.values():
+            if limit and reader.total >= limit:
+                break
+            reader.offer(job)
+        return await reader.finish()
 
 
 def main():
@@ -360,9 +473,7 @@ def main():
     if not cfg.get("enabled"):
         sys.exit("llm.enabled is false in searches.yaml")
     jobs = store.load()
-    n = run(jobs, cfg, redo=args.redo, limit=args.limit,
-            save=lambda: store.save(jobs))
-    store.save(jobs)
+    n = asyncio.run(run(jobs, cfg, args.redo, args.limit))
     print("enriched %d" % n)
 
 

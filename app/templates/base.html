@@ -341,6 +341,18 @@
       <a href="/settings" class="{{ 'on' if page == 'settings' }}">Preferences</a>
     </nav>
 
+    <span id="reading" class="muted" {% if read.state != 'running' %}hidden{% endif %}
+          title="The model reads new descriptions after a fetch; scores update as it goes">
+      <span class="spin"></span>Reading descriptions <span id="read-step"></span>
+    </span>
+    <a id="read-done" href="" hidden>Descriptions read — refresh to re-rank</a>
+
+    {% if run.state != 'running' %}
+    <form action="/search/fast" method="post">
+      <button class="btn btn-head" title="Career sites and the dataset already downloaded; skips LinkedIn">Quick fetch</button>
+    </form>
+    {% endif %}
+
     <form action="/search" method="post">
       <button class="btn btn-head" {% if run.state == 'running' %}disabled{% endif %}>
         {% if run.state == 'running' %}<span class="spin"></span>Fetching…{% else %}Fetch new{% endif %}
@@ -378,6 +390,30 @@ document.getElementById('quit').addEventListener('click', async function () {
       'Vaga has stopped. Close this tab.</p>';
   }
 });
+</script>
+
+<script>
+  // The background reader: show its progress, and once it is done offer a
+  // refresh rather than reorder the page under whoever is reading it.
+  (function () {
+    var box = document.getElementById('reading');
+    var step = document.getElementById('read-step');
+    var done = document.getElementById('read-done');
+    var passes = {{ read.passes }};
+    function show(line) {
+      var m = /\[(\d+\/\d+)\]/.exec(line || '');
+      step.textContent = m ? m[1] : '';
+    }
+    show({{ read.step | tojson }});
+    (function poll() {
+      fetch('/status').then(function (r) { return r.json(); }).then(function (s) {
+        box.hidden = s.reading !== 'running';
+        show(s.read_step);
+        if (s.read_passes !== passes && s.reading !== 'running') { done.hidden = false; }
+        setTimeout(poll, s.reading === 'running' ? 3000 : 15000);
+      }).catch(function () { setTimeout(poll, 30000); });
+    })();
+  })();
 </script>
 
 {% if run.state == 'running' %}
