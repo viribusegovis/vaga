@@ -13,6 +13,8 @@ cv/assets/photo.png
 # Leading slash: an unanchored `searches.yaml` matches at every depth, which
 # also swallowed demo/searches.yaml and shipped a demo that could not start.
 /searches.yaml
+# the career boards you watch: which employers you are looking at
+/companies.yaml
 
 # Real applications: cover-letter drafts naming real employers, plus the PDFs.
 # The _demo and baseline folders are templates and stay tracked.

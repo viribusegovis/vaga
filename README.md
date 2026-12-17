@@ -102,6 +102,7 @@ personal details, so they are gitignored. Copy the examples and fill them in:
 cp cv/master.example.yaml   cv/master.yaml      your CV: every bullet, project, skill
 cp cv/profile.example.md    cv/profile.md       the fuller private reference
 cp searches.example.yaml    searches.yaml       what to search for, and your rules
+cp companies.example.yaml   companies.yaml      career-site boards to watch (optional)
 ```
 
 Then put a photo at `cv/assets/photo.png`, or point `profile.photo` in
