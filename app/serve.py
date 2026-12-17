@@ -86,7 +86,7 @@ def back_to(request):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, status: str = "all", q: str = "",
-          sort: str = "score", mode: str = "", src: str = ""):
+          sort: str = "score", mode: str = "", src: str = "", age: str = ""):
     cfg = prefs.load()
     jobs = store.load()
     kept, rejected = scout.judge(jobs, list(jobs), cfg, skills())
@@ -114,6 +114,11 @@ def index(request: Request, status: str = "all", q: str = "",
         shown = [j for j in shown if j.get("source", "linkedin") == "linkedin"]
     elif src == "careers":
         shown = [j for j in shown if j.get("source", "linkedin") != "linkedin"]
+    if age:
+        # Posting dates are whole days, so "1" means posted today. Undated
+        # postings can't be shown to be recent, so they drop out.
+        shown = [j for j in shown
+                 if j["age_days"] is not None and j["age_days"] < int(age)]
     if q:
         needle = scout.fold(q)
         shown = [j for j in shown if needle in scout.fold(
@@ -126,7 +131,8 @@ def index(request: Request, status: str = "all", q: str = "",
         shown = sorted(shown, key=lambda j: scout.fold(j.get("company", "")))
 
     def url(**over):
-        args = {"status": status, "q": q, "sort": sort, "mode": mode, "src": src}
+        args = {"status": status, "q": q, "sort": sort, "mode": mode, "src": src,
+                "age": age}
         args.update(over)
         return "/?" + urlencode({k: v for k, v in args.items() if v and v != "all"
                                  or k == "status" and v == "all"})
@@ -135,7 +141,8 @@ def index(request: Request, status: str = "all", q: str = "",
     started = {j["id"] for j in shown if tailor.exists(scout.slug(j))}
 
     return render("index.html", request, page="jobs", jobs=shown, counts=counts,
-                  status=status, q=q, sort=sort, mode=mode, src=src, rejected=rejected,
+                  status=status, q=q, sort=sort, mode=mode, src=src, age=age,
+                  rejected=rejected,
                   slug=scout.slug, url=url, back=back_to(request), started=started,
                   sources=SOURCES,
                   seq=fetch_seq["n"], tier=lambda s: tier(s, cutoff))

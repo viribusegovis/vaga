@@ -47,6 +47,13 @@
   </select>
 
   <select onchange="location = this.value">
+    {% for v, label in [('','Posted any time'), ('1','Posted today'), ('3','Last 3 days'),
+                        ('7','Last 7 days'), ('30','Last 30 days')] %}
+      <option value="{{ url(age=v) }}" {{ 'selected' if age == v }}>{{ label }}</option>
+    {% endfor %}
+  </select>
+
+  <select onchange="location = this.value">
     {% for v, label in [('','All sources'), ('careers','Career sites'), ('linkedin','LinkedIn')] %}
       <option value="{{ url(src=v) }}" {{ 'selected' if src == v }}>{{ label }}</option>
     {% endfor %}
@@ -179,7 +186,7 @@
 {% else %}
   <div class="empty">
     <h2>Nothing here yet</h2>
-    <p>{% if q or status != 'all' %}No jobs match this filter.
+    <p>{% if q or status != 'all' or age %}No jobs match this filter.
          <a href="/">Show everything</a>.
        {% else %}Hit <strong>Fetch new</strong> to search LinkedIn and the career sites, or widen your
          searches in <a href="/settings">Preferences</a>.{% endif %}</p>
