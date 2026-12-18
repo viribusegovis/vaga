@@ -1,7 +1,7 @@
 # Vaga
 
-Finds jobs on LinkedIn, throws out the ones that can't work, and ranks the rest
-against your actual CV — then hands the good ones to the `cv/` half to tailor.
+Finds jobs on LinkedIn and on companies' own career sites, throws out the ones
+that can't work, and ranks the rest against your actual CV — then hands the good ones to the `cv/` half to tailor.
 
 *Vaga* is Portuguese for a job opening.
 
@@ -49,9 +49,12 @@ salary if stated, languages needed.
   flattened wall of text.
 - **Interested / Applied / Dismissed** and a free-text note per job, saved to
   `jobs.json` — the same file the CLI reads, so both stay in sync.
-- Filter by status, work mode, commutability or free text; sort by match, date
-  or company.
-- **Fetch new** runs a search in the background and refreshes when it lands.
+- Filter by status, work mode, source, age or free text; sort by match, date
+  or company. Status changes and notes save in place, with Undo.
+- Keyboard triage: `j`/`k` to move, `i`/`a`/`d` to mark, `Enter` to open, `/`
+  to filter; `?` lists the rest.
+- **Fetch new** runs a search in the background; the top bar shows its progress
+  and offers a refresh when it lands, without reordering the page under you.
   **Re-read descriptions** re-runs the model over what's already cached.
 
 ![A job page](docs/screenshots/job-page.png)
@@ -59,8 +62,8 @@ salary if stated, languages needed.
 **Preferences** edits everything that used to mean opening a YAML file: saved
 searches, deal-breakers, scoring weights, the commute table, and which model
 reads descriptions. Your comments in `searches.yaml` survive — the forms rewrite
-individual values and data blocks, never the whole file. A raw YAML editor at
-the bottom covers anything the forms don't, and refuses to save invalid YAML.
+individual values and data blocks, never the whole file. A raw YAML editor
+covers anything the forms don't, and refuses to save invalid YAML.
 
 ![Preferences](docs/screenshots/preferences.png)
 
@@ -102,6 +105,7 @@ personal details, so they are gitignored. Copy the examples and fill them in:
 cp cv/master.example.yaml   cv/master.yaml      your CV: every bullet, project, skill
 cp cv/profile.example.md    cv/profile.md       the fuller private reference
 cp searches.example.yaml    searches.yaml       what to search for, and your rules
+cp companies.example.yaml   companies.yaml      career-site boards to watch (optional)
 ```
 
 Then put a photo at `cv/assets/photo.png`, or point `profile.photo` in
@@ -115,6 +119,7 @@ into a tailored CV and cover letter. `app/tailor.py` is the seam between them.
 
 ```
 searches.yaml         every setting, hand-editable and commented
+companies.yaml        the career-site boards you watch
 requirements.txt      pip install -r this
 Vaga.cmd              double-click to start
 Vaga - Stop.cmd       double-click to stop
@@ -123,6 +128,7 @@ app/
   launcher.py         start/stop/status; what Vaga.cmd calls
   serve.py            the web app
   scout.py            fetch -> filter -> score
+  careers.py          company job boards: ATS feeds, detection, the dataset
   enrich.py           the model reads descriptions, extracts facts
   assistant.py        the grounded chat on a job page
   tailor.py           seeds cv/applications/<slug>/, drives cv/render.py
@@ -175,6 +181,61 @@ No login, no API key. Two consequences worth knowing:
   top of the digest. Scripting it is against LinkedIn's ToS, so keep the delays
   and don't run it in a loop.
 
+### Career sites
+
+Most companies hire through an applicant tracking system — Greenhouse, Lever,
+Ashby, Teamtailor, Recruitee, Personio, SmartRecruiters, Workable, Workday,
+BambooHR — and each publishes a public feed of the company's open roles, the
+same one its careers page is built from. Vaga reads those directly, alongside
+the LinkedIn searches: no key, no rate-limit dance, and the description comes in
+the same response. Pages on no ATS are read through the schema.org `JobPosting`
+markup Google for Jobs requires.
+
+Postings reach it two ways:
+
+- **Boards you watch**, in `companies.yaml`. Paste a careers URL into
+  Preferences → Career sites and Vaga works out the ATS behind it, from the URL,
+  its redirects, or the embed in the page. **Add boards from the Portugal tech
+  list** does that for every company on
+  [marmelo/tech-companies-in-portugal](https://github.com/marmelo/tech-companies-in-portugal).
+- **The dataset**: a daily dump of ~1.4M postings from ~29k boards that
+  [Riley-Dorrington/job-board-aggregator](https://github.com/Riley-Dorrington/job-board-aggregator)
+  builds from Common Crawl. Vaga downloads it once a day (~70 MB), keeps titles
+  matching `careers.title_include` that are remote-in-Europe, remote with no
+  place named, or in a commutable country, and **re-reads every match live from
+  its ATS** before keeping it. A posting that closed since the dump is dropped,
+  not shown.
+
+Every career-site posting then goes through the same deal-breakers, model pass
+and scoring as a LinkedIn one, so remote ranks first, then the commute table
+does the rest. A remote posting that names no place is kept only when its
+description opens it to Europe or the world; most are US-only. When a board
+stops listing a posting, it is flagged *No longer listed* and dropped from the
+list, unless you had marked it interested or applied. A posting found on both
+LinkedIn and a career site is kept once, preferring the copy already cached.
+
+**Discover boards with Brave** finds boards the other two miss, by searching
+each ATS host for `careers.discover_terms`. It needs a
+[Brave Search API](https://brave.com/search/api/) key in `BRAVE_API_KEY`; the
+monthly free credit covers about 1,000 queries, and one run uses one per host and
+term. It only takes *boards* from the results, never postings — a search result
+is weeks stale and knows nothing of your CV, so every posting still comes from a
+live feed.
+
+Limits worth knowing: Workday pages stop at 2,000 postings, so a board bigger
+than 200 is read through its country facet (your `commutable_countries` only);
+career pages that build their job list with JavaScript, with no ATS link in the
+HTML, can't be read; iCIMS and Paylocity postings in the dataset are skipped,
+since they have no public feed.
+
+```
+python app/careers.py detect URL       which ATS a careers page runs on
+python app/careers.py add URL [NAME]   detect it and add it to companies.yaml
+python app/careers.py seed             the Portugal list
+python app/careers.py discover         Brave Search (BRAVE_API_KEY)
+python app/scout.py --no-linkedin      career sites only
+```
+
 ## Reading descriptions with a local model
 
 Off unless Ollama is running; toggle it in Preferences.
@@ -211,8 +272,11 @@ whether a fetch takes 4 minutes or 12 — that's `granite4.2:3b`. `chat_model`
 answers one question at a time on a job page, where quality matters and volume
 is one — that's `granite4.2:8b`. Both are set in Preferences.
 
-Timings are three descriptions at a time; `llm.workers` controls that, and 3
-measured about 1.6x faster than one at a time.
+Timings are three descriptions at a time (`llm.workers`). Ollama 0.35 serves
+one request at a time by default, so the others queue; raising
+`OLLAMA_NUM_PARALLEL` measured only 1.08x faster with 2 slots on an RX 5700 XT,
+because the time goes on reading the description, which already saturates the
+GPU.
 
 The 8B's extra point is `work_mode` on a posting whose only signal is
 "Location Flexibility: Primary Location Only" — no regex would catch that, and

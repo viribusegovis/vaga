@@ -9,6 +9,7 @@ write back to the same files scout.py reads, so the CLI and the UI never
 disagree about state.
 """
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import assistant
+import careers
 import enrich
 import prefs
 import scout
@@ -48,6 +50,13 @@ run_state = {"state": "idle", "output": "", "failed": False, "step": ""}
 # auto-updating view must not do.
 fetch_seq = {"n": 0}
 
+# The model reads descriptions in a process of its own, after a fetch rather
+# than inside it: at ~30s a description, a fetch would otherwise only end when
+# the model does. It has its own lock, so Fetch new stays usable meanwhile, and
+# it saves only its facts (store.save_facts), so neither undoes the other.
+read_guard = threading.Lock()
+read_state = {"state": "idle", "step": "", "next": None, "proc": None, "passes": 0}
+
 
 def skills():
     return yaml.safe_load(scout.MASTER.read_text(encoding="utf-8"))["skills"]
@@ -59,8 +68,25 @@ def tier(score, cutoff):
     return "tier-warm" if score >= cutoff - 15 else "tier-cool"
 
 
+@app.middleware("http")
+async def redirects_as_json(request: Request, call_next):
+    """Answer a script's form post with where it would have gone, not the page.
+
+    The forms post and redirect, which a browser follows by loading the next
+    page. The page script posts the same forms with this header instead and
+    shows the outcome in place; the target URL carries the message (msg, kind),
+    so every route keeps its one contract.
+    """
+    response = await call_next(request)
+    if request.headers.get("x-vaga") == "fetch" and response.status_code in (302, 303):
+        return JSONResponse({"redirect": response.headers["location"]})
+    return response
+
+
 def render(name, request, **ctx):
     ctx.setdefault("run", run_state)
+    ctx.setdefault("seq", fetch_seq["n"])
+    ctx.setdefault("read", read_state)
     ctx.setdefault("flash", request.query_params.get("msg"))
     ctx.setdefault("flash_kind", request.query_params.get("kind", "ok"))
     return HTMLResponse(templates.get_template(name).render(**ctx))
@@ -76,7 +102,7 @@ def back_to(request):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, status: str = "all", q: str = "",
-          sort: str = "score", mode: str = ""):
+          sort: str = "score", mode: str = "", src: str = "", age: str = ""):
     cfg = prefs.load()
     jobs = store.load()
     kept, rejected = scout.judge(jobs, list(jobs), cfg, skills())
@@ -100,6 +126,15 @@ def index(request: Request, status: str = "all", q: str = "",
         shown = [j for j in shown if j["commute"] >= 0.5 or j.get("mode") == "remote"]
     elif mode:
         shown = [j for j in shown if j.get("mode") == mode]
+    if src == "linkedin":
+        shown = [j for j in shown if j.get("source", "linkedin") == "linkedin"]
+    elif src == "careers":
+        shown = [j for j in shown if j.get("source", "linkedin") != "linkedin"]
+    if age:
+        # Posting dates are whole days, so "1" means posted today. Undated
+        # postings can't be shown to be recent, so they drop out.
+        shown = [j for j in shown
+                 if j["age_days"] is not None and j["age_days"] < int(age)]
     if q:
         needle = scout.fold(q)
         shown = [j for j in shown if needle in scout.fold(
@@ -112,7 +147,8 @@ def index(request: Request, status: str = "all", q: str = "",
         shown = sorted(shown, key=lambda j: scout.fold(j.get("company", "")))
 
     def url(**over):
-        args = {"status": status, "q": q, "sort": sort, "mode": mode}
+        args = {"status": status, "q": q, "sort": sort, "mode": mode, "src": src,
+                "age": age}
         args.update(over)
         return "/?" + urlencode({k: v for k, v in args.items() if v and v != "all"
                                  or k == "status" and v == "all"})
@@ -121,8 +157,10 @@ def index(request: Request, status: str = "all", q: str = "",
     started = {j["id"] for j in shown if tailor.exists(scout.slug(j))}
 
     return render("index.html", request, page="jobs", jobs=shown, counts=counts,
-                  status=status, q=q, sort=sort, mode=mode, rejected=rejected,
+                  status=status, q=q, sort=sort, mode=mode, src=src, age=age,
+                  rejected=rejected,
                   slug=scout.slug, url=url, back=back_to(request), started=started,
+                  sources=SOURCES,
                   seq=fetch_seq["n"], tier=lambda s: tier(s, cutoff))
 
 
@@ -204,6 +242,7 @@ def detail_rows(job):
         ("Posted", job.get("posted") or "not stated"),
         ("First seen", job.get("first_seen") or "—"),
         ("Employment type", job.get("employment_type") or "—"),
+        ("Source", SOURCES.get(job.get("source", "linkedin"), job.get("source"))),
         ("LinkedIn seniority", job.get("seniority") or "—"),
         ("Job function", job.get("job_function") or "—"),
         ("Found by search", job.get("via") or "—"),
@@ -217,9 +256,23 @@ def detail_rows(job):
         ("Languages", ", ".join(llm.get("languages_required") or []) or "none stated"),
         ("Salary", llm.get("salary") or "not stated"),
         ("Read by model", "yes" if llm else "no — keywords only"),
-        ("LinkedIn id", job.get("id")),
+        ("Id", job.get("id")),
     ]
-    return [(k, v) for k, v in rows]
+    if job.get("closed"):
+        rows.insert(3, ("No longer listed", "since %s" % job["closed"]))
+    if job.get("source", "linkedin") != "linkedin":
+        # LinkedIn-only fields say nothing about a career-site posting.
+        rows = [r for r in rows if r[0] not in ("LinkedIn seniority", "Job function")]
+    return rows
+
+
+# Display names for job sources, for the chips and the job page.
+SOURCES = {
+    "linkedin": "LinkedIn", "greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby",
+    "recruitee": "Recruitee", "teamtailor": "Teamtailor", "personio": "Personio",
+    "smartrecruiters": "SmartRecruiters", "workable": "Workable", "workday": "Workday",
+    "bamboohr": "BambooHR", "jsonld": "careers page",
+}
 
 
 def ago(ts):
@@ -244,7 +297,7 @@ def job_page(request: Request, job_id: str):
     files = tailor.pdfs(slug)
     chat = assistant.history(job)
     llm_cfg = cfg.get("llm", {})
-    return render("job.html", request, page="jobs", job=job, slug=slug,
+    return render("job.html", request, page="jobs", job=job, slug=slug, sources=SOURCES,
                   chat=chat, presets=assistant.PRESETS,
                   chat_model=llm_cfg.get("chat_model") or llm_cfg.get("model", "?"),
                   proposed=assistant.proposed_yaml(chat[-1]["content"]) if chat and
@@ -409,8 +462,27 @@ async def apply_yaml(request: Request, job_id: str):
 
 # ------------------------------------------------------------- background runs
 
-def spawn(script, args, label):
-    """Run a CLI script in a worker thread, streaming its progress to the page."""
+def start(script, args):
+    """Start a CLI script with its output piped back line by line.
+
+    -u and line buffering so progress reaches the page as it happens rather
+    than all at once when the run ends. UTF-8 on both ends: a pipe otherwise
+    gets the Windows codepage, and a job title outside it (e.g. Greek
+    homoglyphs) kills the run.
+    """
+    return subprocess.Popen(
+        [sys.executable, "-u", str(store.APP / script)] + args,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", cwd=store.APP, bufsize=1,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+
+def spawn(script, args, label, after):
+    """Run a CLI script in a worker thread, streaming its progress to the page.
+
+    `after()`, when given, runs once the script has succeeded, before the page
+    is told the run is over.
+    """
     if busy.locked():
         return
 
@@ -419,34 +491,82 @@ def spawn(script, args, label):
             run_state.update(state="running", output="", failed=False,
                              step="starting…")
             lines = []
-            # -u and line buffering so progress reaches the page as it happens
-            # rather than all at once when the run ends.
-            proc = subprocess.Popen(
-                [sys.executable, "-u", str(store.APP / script)] + args,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, cwd=store.APP, bufsize=1)
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    lines.append(line)
-                    run_state["step"] = line.strip()
-            proc.wait()
-            run_state.update(state="idle", failed=proc.returncode != 0, step="",
-                             output="\n".join(lines)[-4000:] or label)
-            fetch_seq["n"] += 1
+            returncode = None
+            try:
+                proc = start(script, args)
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        lines.append(line)
+                        run_state["step"] = line.strip()
+                returncode = proc.wait()
+                if returncode == 0 and after:
+                    after()
+            finally:
+                # Reset even if this thread dies, so the page never shows a
+                # run that is no longer happening.
+                run_state.update(state="idle", failed=returncode != 0, step="",
+                                 output="\n".join(lines)[-4000:] or label)
+                fetch_seq["n"] += 1
 
     threading.Thread(target=work, daemon=True).start()
 
 
+def read_in_background(args):
+    """Run enrich.py beside the app, streaming its progress to read_state.
+
+    A pass picks the postings it reads when it starts, so a request that
+    arrives while one runs (a fetch finished meanwhile) queues one more pass
+    instead of being dropped; --redo wins if any request asked for it.
+    """
+    with read_guard:
+        if read_state["state"] == "running":
+            queued = read_state["next"] or []
+            read_state["next"] = ["--redo"] if "--redo" in args + queued else []
+            return
+        read_state.update(state="running", step="starting…", next=None)
+
+    def work():
+        current = args
+        try:
+            while current is not None:
+                proc = start("enrich.py", current)
+                read_state["proc"] = proc
+                for line in proc.stdout:
+                    if line.strip():
+                        read_state["step"] = line.strip()
+                proc.wait()
+                with read_guard:
+                    current, read_state["next"] = read_state["next"], None
+        finally:
+            with read_guard:
+                read_state.update(state="idle", step="", proc=None, next=None)
+                read_state["passes"] += 1
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def read_after_fetch():
+    """Hand the postings a fetch saved to the model, when the model is on."""
+    if prefs.load().get("llm", {}).get("enabled"):
+        read_in_background([])
+
+
 @app.post("/search")
 def search():
-    spawn("scout.py", [], "search finished")
+    spawn("scout.py", ["--no-llm"], "search finished", read_after_fetch)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/search/fast")
+def search_fast():
+    spawn("scout.py", ["--fast", "--no-llm"], "quick fetch finished", read_after_fetch)
     return RedirectResponse("/", status_code=303)
 
 
 @app.post("/enrich")
 def reenrich():
-    spawn("enrich.py", ["--redo"], "descriptions re-read")
+    read_in_background(["--redo"])
     return RedirectResponse("/", status_code=303)
 
 
@@ -458,6 +578,9 @@ def status():
         "state": run_state["state"],
         "step": run_state.get("step", ""),
         "seq": fetch_seq["n"],
+        "reading": read_state["state"],
+        "read_step": read_state["step"],
+        "read_passes": read_state["passes"],
         "total": len(jobs),
         "unread": sum(1 for j in jobs.values()
                       if j.get("description") and not j.get("llm")),
@@ -468,12 +591,18 @@ def status():
 def shutdown():
     """Close the app from its own page, or from `launcher.py stop`.
 
-    Refused while a search or enrichment is running: those write jobs.json as
-    they go, and killing one mid-write is the only way to damage the cache.
+    Refused while a fetch is running: it holds its own copy of the jobs and
+    saves it whole, so stopping it loses what it fetched. The background reader
+    is stopped instead of waited for, which can take hours: its facts are on
+    disk within a second of each read, so only the read in progress is lost.
     """
     if busy.locked():
         return JSONResponse(
             {"error": "a run is in progress — let it finish first"}, status_code=409)
+    proc = read_state["proc"]
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        proc.wait()
 
     def bye():
         time.sleep(0.4)          # let this response reach the browser first
@@ -495,7 +624,7 @@ def auto_fetch_loop():
             continue
         time.sleep(minutes * 60)
         if not busy.locked():
-            spawn("scout.py", [], "scheduled search finished")
+            spawn("scout.py", ["--no-llm"], "scheduled search finished", read_after_fetch)
 
 
 # ------------------------------------------------------------------ preferences
@@ -524,6 +653,8 @@ def settings(request: Request):
                   scoring=cfg["scoring"], weights=cfg["scoring"]["weights"],
                   commute=cfg["scoring"]["commute"], llm=cfg.get("llm", {}),
                   fetch=cfg["fetch"], raw_yaml=prefs.raw(), stats=stats,
+                  careers=cfg.get("careers"), companies=careers.load_companies(),
+                  sources=SOURCES, brave_key=bool(os.environ.get("BRAVE_API_KEY")),
                   ollama_models=ollama_models(cfg.get("llm", {})))
 
 
@@ -621,6 +752,74 @@ async def save_llm(request: Request):
         ("fetch", "auto_every_minutes"): int(form["auto_every_minutes"]),
         ("llm", "workers"): int(form["workers"]),
     }))
+
+
+@app.post("/settings/careers")
+async def save_careers(request: Request):
+    form = await request.form()
+    err = prefs.update({
+        ("careers", "enabled"): "enabled" in form,
+        ("careers", "dataset"): "dataset" in form,
+        ("careers", "max_age_days"): int(form["max_age_days"]),
+        ("careers", "max_new"): int(form["max_new"]),
+    })
+    if err:
+        return done(err)
+    return done(prefs.update_block(("careers", "title_include"),
+                                   csv_list(form["title_include"]), 4))
+
+
+@app.post("/settings/companies")
+async def drop_companies(request: Request):
+    form = await request.form()
+    drop = {int(i) for i in form.getlist("drop")}
+    if not drop:
+        return done(ok="Nothing ticked, nothing removed.")
+    companies = careers.load_companies()
+    careers.save_companies([c for i, c in enumerate(companies) if i not in drop])
+    return done(ok="Stopped watching %d board%s." % (len(drop), "" if len(drop) == 1 else "s"))
+
+
+@app.post("/settings/companies/add")
+def add_company(url: str = Form(...), name: str = Form("")):
+    """Detect the board behind a careers URL and start watching it.
+
+    Runs in the request: detection is a handful of requests, a few seconds.
+    """
+    cfg = prefs.load()
+    hit = asyncio.run(careers.detect_url(cfg["careers"], url.strip()))
+    if not hit:
+        return done("No job board Vaga can read was found behind %s. If the page builds "
+                    "its job list with JavaScript, try the link its job cards point to."
+                    % url.strip())
+    ats, slug, n = hit
+    companies = careers.load_companies()
+    label = name.strip() or careers.pretty(slug if ats != "jsonld" else
+                                           careers.urlparse(slug).hostname)
+    grown = careers.with_company(companies, label, ats, slug, "manual")
+    if len(grown) == len(companies):
+        return done(ok="Already watching that board (%s %s)." % (SOURCES[ats], slug))
+    careers.save_companies(grown)
+    return done(ok="Watching %s: %s board %s, %d open now. They arrive on the next fetch."
+                % (label, SOURCES[ats], slug, n))
+
+
+@app.post("/careers/fetch")
+def careers_fetch():
+    spawn("scout.py", ["--no-linkedin", "--no-llm"], "career sites read", read_after_fetch)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/careers/seed")
+def careers_seed():
+    spawn("careers.py", ["seed"], "Portugal list checked", None)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/careers/discover")
+def careers_discover():
+    spawn("careers.py", ["discover"], "board discovery finished", None)
+    return RedirectResponse("/", status_code=303)
 
 
 @app.post("/settings/raw")

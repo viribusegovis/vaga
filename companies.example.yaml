@@ -1,0 +1,34 @@
+# Company career boards Vaga reads directly, on every "Fetch new".
+# Copy this to companies.yaml; the entries below are made up, to show the shape.
+#
+#   ats   which applicant tracking system the board runs on: ashby, bamboohr,
+#         greenhouse, jsonld, lever, personio, recruitee, smartrecruiters,
+#         teamtailor, workable or workday
+#   slug  the board's name on that ATS: the bit of the careers URL that names
+#         the company. Workday is tenant|wdN|site. jsonld is a careers page URL.
+#   from  how it got here: manual, portugal-list or brave
+#
+# Add one from Preferences -> Career sites by pasting a careers URL, or
+#   python app/careers.py add https://jobs.lever.co/example
+
+companies:
+- name: Northwind Labs
+  ats: greenhouse
+  slug: northwindlabs
+  from: manual
+- name: Lumen Freight
+  ats: lever
+  slug: lumenfreight
+  from: manual
+- name: Quill Health
+  ats: ashby
+  slug: QuillHealth
+  from: brave
+- name: Atlas Mobility
+  ats: workday
+  slug: atlasmobility|wd3|AtlasCareers
+  from: portugal-list
+- name: Harbor Studio
+  ats: jsonld
+  slug: https://careers.example.com/jobs
+  from: manual
