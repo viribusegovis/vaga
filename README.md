@@ -49,9 +49,12 @@ salary if stated, languages needed.
   flattened wall of text.
 - **Interested / Applied / Dismissed** and a free-text note per job, saved to
   `jobs.json` — the same file the CLI reads, so both stay in sync.
-- Filter by status, work mode, commutability or free text; sort by match, date
-  or company.
-- **Fetch new** runs a search in the background and refreshes when it lands.
+- Filter by status, work mode, source, age or free text; sort by match, date
+  or company. Status changes and notes save in place, with Undo.
+- Keyboard triage: `j`/`k` to move, `i`/`a`/`d` to mark, `Enter` to open, `/`
+  to filter; `?` lists the rest.
+- **Fetch new** runs a search in the background; the top bar shows its progress
+  and offers a refresh when it lands, without reordering the page under you.
   **Re-read descriptions** re-runs the model over what's already cached.
 
 ![A job page](docs/screenshots/job-page.png)
@@ -59,8 +62,8 @@ salary if stated, languages needed.
 **Preferences** edits everything that used to mean opening a YAML file: saved
 searches, deal-breakers, scoring weights, the commute table, and which model
 reads descriptions. Your comments in `searches.yaml` survive — the forms rewrite
-individual values and data blocks, never the whole file. A raw YAML editor at
-the bottom covers anything the forms don't, and refuses to save invalid YAML.
+individual values and data blocks, never the whole file. A raw YAML editor
+covers anything the forms don't, and refuses to save invalid YAML.
 
 ![Preferences](docs/screenshots/preferences.png)
 
