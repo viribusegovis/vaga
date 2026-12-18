@@ -105,7 +105,8 @@
                 {% if st == 'new' %}hidden{% endif %}>{{ st }}</span>
           {% if j.closed %}<span class="tag bad" title="Its board stopped listing it on {{ j.closed }}">Closed</span>{% endif %}
           {{ mode_tag(j, llm) }}
-          {% if j.commute is not none and j.mode != 'remote' %}
+          {# A free commute is the common case; only a costly one is worth a tag. #}
+          {% if j.commute is not none and j.mode != 'remote' and j.commute < 1 %}
             <span class="tag {{ 'ok' if j.commute >= 0.8 else ('warn' if j.commute >= 0.5 else 'bad') }}"
                   title="Commute: 1.00 is free, 0.00 is impossible">{{ '%.2f'|format(j.commute) }}</span>
           {% endif %}

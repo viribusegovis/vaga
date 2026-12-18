@@ -40,7 +40,16 @@
   // Post form data to an existing route. The server answers a script's post
   // with {redirect} instead of redirecting (see serve.redirects_as_json); the
   // message the page would have shown rides on that URL as msg/kind.
-  V.post = async function (action, data) {
+  // Posts go one at a time. Each route loads jobs.json, changes one job and
+  // saves it whole, so two overlapping posts (i on one row, a on the next)
+  // would each save over the other's change.
+  var queue = Promise.resolve();
+  V.post = function (action, data) {
+    var turn = queue.then(function () { return send(action, data); });
+    queue = turn.catch(function () {});
+    return turn;
+  };
+  async function send(action, data) {
     var res = await fetch(action, {
       method: 'POST', body: data, headers: { 'X-Vaga': 'fetch' }
     });
@@ -53,7 +62,7 @@
     var u = new URL(out.redirect || '/', location.origin);
     return { redirect: u, msg: u.searchParams.get('msg'),
              kind: u.searchParams.get('kind') || 'ok' };
-  };
+  }
 
   V.form = function (pairs) {
     var f = new FormData();

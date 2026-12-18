@@ -154,7 +154,7 @@ textarea.code {
 }
 .seg a, .seg button {
   font: inherit; font-size: 12.5px; font-weight: 550; color: var(--muted);
-  padding: 2px 9px; border-radius: var(--r-sm); border: 0; background: none; cursor: pointer;
+  padding: 2px 8px; border-radius: var(--r-sm); border: 0; background: none; cursor: pointer;
   display: inline-flex; align-items: center; gap: 6px; line-height: 20px;
 }
 .seg a:hover, .seg button:hover { color: var(--ink); background: var(--raised); text-decoration: none; }
@@ -268,7 +268,7 @@ dialog::backdrop { background: rgba(4,8,12,.6); }
   background: var(--canvas); border-bottom: 1px solid var(--line);
 }
 .search {
-  position: relative; display: flex; align-items: center; flex: 1 1 150px; max-width: 300px;
+  position: relative; display: flex; align-items: center; flex: 1 1 120px; max-width: 280px;
 }
 .search input { width: 100%; padding-left: 28px; padding-right: 28px; }
 .search svg { position: absolute; left: 9px; color: var(--faint); pointer-events: none; }
@@ -276,6 +276,7 @@ dialog::backdrop { background: rgba(4,8,12,.6); }
 .search input:focus ~ kbd { display: none; }
 .filters select { height: 28px; }
 .filters .pick { display: flex; gap: var(--s2); margin-left: auto; }
+.filters .pick select { padding-left: 6px; }
 .result-line { font-size: 12px; color: var(--faint); padding: 0 2px var(--s2); display: flex; gap: var(--s3); }
 
 .list { border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
@@ -403,6 +404,8 @@ table.cut-table td:last-child { color: var(--faint); }
 .prose h1, .prose h2, .prose h3, .prose h4 { font-size: 14px; margin: 1.3em 0 .45em; }
 .prose strong, .prose b { font-weight: 640; }
 .prose a { overflow-wrap: anywhere; }
+/* LinkedIn pads its markup with empty paragraphs and doubled breaks. */
+.prose p:empty, .prose p:has(> br:only-child), .prose br + br { display: none; }
 
 /* tabs */
 .tabs { display: flex; gap: 2px; padding: 0 var(--s2); border-bottom: 1px solid var(--line);
