@@ -135,7 +135,7 @@
     var news = s.seq !== seq;
     var reread = s.read_passes !== passes && s.reading !== 'running';
     el('live-fresh').hidden = !(news || reread);
-    el('live-fresh').textContent = news ? 'New results — refresh' : 'Scores updated — refresh';
+    el('live-fresh').textContent = news ? 'New results · refresh' : 'Scores updated · refresh';
   }
 
   var pollTimer;

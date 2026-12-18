@@ -16,7 +16,7 @@
       <div class="panel-b">
         <div class="job-head">
           <span class="logo lg" aria-hidden="true">{{ (job.company or '?')[0]|upper }}{% if job.logo %}<img
-            src="/logo/{{ job.id }}" alt="" onerror="this.remove()">{% endif %}</span>
+            src="/logo/{{ job.id }}" alt="" onload="this.className='ok'" onerror="this.remove()">{% endif %}</span>
           <div class="grow" style="min-width:0">
             <h1>{{ job.title }}</h1>
             <div class="row-sub"><b>{{ job.company }}</b>{% if job.location %}<span class="sep">·</span>{{ job.location }}{% endif %}{% if job.age_days is not none %}<span class="sep">·</span>posted {{ 'today' if job.age_days == 0 else job.age_days ~ ' days ago' }}{% endif %}</div>

@@ -88,9 +88,11 @@ kbd {
 /* live status: one line, never wraps, never pushes the buttons around */
 .live {
   flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end;
-  gap: var(--s3); font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  gap: var(--s3); font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden;
 }
-.live-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.live-item { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; }
+.live-item.fresh { flex: none; }
+@media (max-width: 1100px) { #live-run-step, .live-long { display: none; } }
 .live-item .txt { overflow: hidden; text-overflow: ellipsis; }
 .live-item .txt b { color: var(--ink); font-weight: 600; }
 .live-item.fresh {
@@ -225,7 +227,10 @@ main { max-width: 1360px; margin: 0 auto; padding: var(--s4); }
   color: var(--faint); font-weight: 650; font-size: 12.5px;
 }
 .logo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
-            background: #fff; padding: 2px; }
+            padding: 2px; opacity: 0; }
+/* Only a decoded image hides the monogram, so a slow or broken logo never
+   shows as an empty white tile. */
+.logo img.ok { opacity: 1; background: #fff; }
 .logo.lg { width: 44px; height: 44px; font-size: 18px; border-radius: var(--r); }
 
 /* ------------------------------------------------------------------ toasts */
@@ -421,7 +426,7 @@ table.cut-table td:last-child { color: var(--faint); }
 .warmth.warming .dot { background: var(--warn); }
 .warmth.off .dot { background: var(--bad); }
 .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: var(--s2); }
-.presets .btn { justify-content: flex-start; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.presets .btn { justify-content: flex-start; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .thread { display: flex; flex-direction: column; gap: var(--s3); padding: 0 var(--s3);
           flex: 1; min-height: 60px; overflow: auto; }
 .msg .who { font-size: 11px; font-weight: 600; color: var(--faint); margin-bottom: 3px; }

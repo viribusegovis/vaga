@@ -25,28 +25,28 @@
   <nav class="seg" aria-label="Status" id="status-seg">
     {% for s, label in [('all','All'), ('new','New'), ('interested','Interested'),
                         ('applied','Applied'), ('dismissed','Dismissed')] %}
-      <a href="{{ url(status=s) }}" class="{{ 'on' if status == s }}" data-count="{{ s }}">
+      <a href="{{ url(status=s) }}" class="{{ 'on' if status == s }}" data-count="{{ s }}" data-k="status" data-v="{{ s }}">
         {{ label }} <span class="n">{{ counts.get(s, 0) }}</span></a>
     {% endfor %}
   </nav>
 
   <nav class="seg" aria-label="Work mode">
     {% for v, label in [('','Any'), ('remote','Remote'), ('hybrid','Hybrid'), ('reachable','Commutable')] %}
-      <a href="{{ url(mode=v) }}" class="{{ 'on' if mode == v }}">{{ label }}</a>
+      <a href="{{ url(mode=v) }}" class="{{ 'on' if mode == v }}" data-k="mode" data-v="{{ v }}">{{ label }}</a>
     {% endfor %}
   </nav>
 
   <nav class="seg" aria-label="Source">
     {% for v, label in [('','All sources'), ('careers','Career sites'), ('linkedin','LinkedIn')] %}
-      <a href="{{ url(src=v) }}" class="{{ 'on' if src == v }}">{{ label }}</a>
+      <a href="{{ url(src=v) }}" class="{{ 'on' if src == v }}" data-k="src" data-v="{{ v }}">{{ label }}</a>
     {% endfor %}
   </nav>
 
   <div class="pick">
-  <select onchange="location = this.value" aria-label="Posted within">
+  <select onchange="location = this.value" aria-label="Posted within" data-k="age">
     {% for v, label in [('','Any time'), ('1','Today'), ('3','Last 3 days'),
                         ('7','Last 7 days'), ('30','Last 30 days')] %}
-      <option value="{{ url(age=v) }}" {{ 'selected' if age == v }}>{{ label }}</option>
+      <option value="{{ url(age=v) }}" data-v="{{ v }}" {{ 'selected' if age == v }}>{{ label }}</option>
     {% endfor %}
   </select>
   <select onchange="location = this.value" aria-label="Sort">
@@ -79,18 +79,21 @@
 </div>
 
 {% if jobs %}
-<div class="list" id="list">
+<div class="list" id="list" {% if status == 'all' and not (mode or src or age or q) %}data-full{% endif %}>
 {% for j in jobs %}
   {% set llm = j.llm or {} %}
   {% set st = j.status or 'new' %}
   <div class="row {{ tier(j.score) }} {{ 'is-dismissed' if st == 'dismissed' }}" id="j-{{ j.id }}"
-       data-id="{{ j.id }}" data-status="{{ st }}"
+       data-id="{{ j.id }}" data-status="{{ st }}" data-mode="{{ j.mode or '' }}"
+       data-src="{{ 'linkedin' if (j.source or 'linkedin') == 'linkedin' else 'careers' }}"
+       data-age="{{ '' if j.age_days is none else j.age_days }}"
+       data-near="{{ 1 if j.mode == 'remote' or (j.commute is not none and j.commute >= 0.5) else 0 }}"
        data-hay="{{ (j.title ~ ' ' ~ j.company ~ ' ' ~ (j.location or '') ~ ' ' ~ (llm.summary or ''))|lower }}">
     <div class="row-main">
       <button class="score" type="button" data-why aria-label="Score {{ j.score }}, show breakdown"
               title="Why {{ j.score }}?">{{ j.score }}</button>
       <span class="logo" aria-hidden="true">{{ (j.company or '?')[0]|upper }}{% if j.logo %}<img
-        src="/logo/{{ j.id }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}</span>
+        src="/logo/{{ j.id }}" alt="" loading="lazy" onload="this.className='ok'" onerror="this.remove()">{% endif %}</span>
       <div class="row-text">
         <div class="row-title"><a href="/job/{{ j.id }}?back={{ back|urlencode }}" data-open>{{ j.title }}</a></div>
         <div class="row-sub"><b>{{ j.company }}</b>{% if j.location %}<span class="sep">·</span>{{ j.location }}{% endif %}{% if j.source and j.source != 'linkedin' %}<span class="sep">·</span>{{ sources.get(j.source, j.source) }}{% endif %}</div>
@@ -224,12 +227,24 @@
   var noMatch = document.getElementById('no-match');
   var shown = document.getElementById('shown-count');
   var serverQ = q.value;
+  // When the page holds every job (rendered unfiltered), the facets filter here
+  // instead of asking the server, which rescores everything for each click.
+  var full = list && list.hasAttribute('data-full');
+  var facet = { status: 'all', mode: '', src: '', age: '' };
+  function passes(r) {
+    var d = r.dataset;
+    if (facet.status !== 'all' && d.status !== facet.status) return false;
+    if (facet.mode === 'reachable' ? d.near !== '1' : facet.mode && d.mode !== facet.mode) return false;
+    if (facet.src && d.src !== facet.src) return false;
+    if (facet.age && (d.age === '' || +d.age >= +facet.age)) return false;
+    return true;
+  }
   function filter() {
     var needle = q.value.trim().toLowerCase();
     if (needle === serverQ.toLowerCase()) needle = '';
     var n = 0;
     rows.forEach(function (r) {
-      var hit = !needle || r.dataset.hay.indexOf(needle) !== -1;
+      var hit = (!needle || r.dataset.hay.indexOf(needle) !== -1) && passes(r);
       r.hidden = !hit;
       if (hit) n++;
     });
@@ -239,6 +254,50 @@
     if (sel && sel.hidden) select(null);
   }
   q.addEventListener('input', filter);
+
+  function setFacet(k, v) {
+    facet[k] = v;
+    document.querySelectorAll('.filters a[data-k="' + k + '"]').forEach(function (a) {
+      a.classList.toggle('on', a.dataset.v === v);
+    });
+    var u = new URLSearchParams();
+    Object.keys(facet).forEach(function (key) {
+      if (facet[key] && facet[key] !== 'all') u.set(key, facet[key]);
+    });
+    var sortSel = document.querySelector('select[aria-label=Sort]');
+    var sortV = new URL(sortSel.value, location.origin).searchParams.get('sort');
+    if (sortV && sortV !== 'score') u.set('sort', sortV);
+    // the address bar, the sort links and the hidden search fields follow along
+    history.replaceState(null, '', '/?' + u.toString());
+    filter();
+  }
+  if (full) {
+    document.querySelector('.filters').addEventListener('click', function (e) {
+      var a = e.target.closest('a[data-k]');
+      if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      setFacet(a.dataset.k, a.dataset.v);
+    });
+    var ageSel = document.querySelector('select[data-k=age]');
+    ageSel.onchange = function () { setFacet('age', ageSel.selectedOptions[0].dataset.v); };
+    // Sorting and a full-text search go to the server; take the facets along.
+    var withFacets = function (u) {
+      Object.keys(facet).forEach(function (k) {
+        if (facet[k] && facet[k] !== 'all') u.searchParams.set(k, facet[k]);
+      });
+      return u;
+    };
+    var sortSel = document.querySelector('select[aria-label=Sort]');
+    sortSel.onchange = function () { location = withFacets(new URL(sortSel.value, location.origin)).href; };
+    document.getElementById('search-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var u = withFacets(new URL('/', location.origin));
+      if (q.value.trim()) u.searchParams.set('q', q.value.trim());
+      var sv = new URL(sortSel.value, location.origin).searchParams.get('sort');
+      if (sv && sv !== 'score') u.searchParams.set('sort', sv);
+      location = u.href;
+    });
+  }
 
   /* -------------------------------------------------------------- status */
   var LABEL = { interested: 'Interested', applied: 'Applied', dismissed: 'Dismissed', 'new': 'Reset to new' };
