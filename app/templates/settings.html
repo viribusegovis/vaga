@@ -393,11 +393,30 @@
     if (c) c.textContent = n ? n + ' ticked' : '';
   });
 
+  // The forms that save in place change searches.yaml under the raw editor,
+  // which holds the file as it was when the page loaded. Saving that copy
+  // would undo them, so it is refetched first, and can't be saved meanwhile.
+  var raw = document.querySelector('#raw textarea');
+  var rawSave = document.querySelector('#raw .sec-foot .btn');
+  document.addEventListener('saved', async function (e) {
+    if (e.target.closest('#raw')) return;
+    rawSave.disabled = true;
+    try {
+      var html = await (await fetch('/settings')).text();
+      raw.value = new DOMParser().parseFromString(html, 'text/html')
+        .querySelector('#raw textarea').value;
+      rawSave.disabled = false;
+    } catch (err) {
+      V.toast('Reload this page before editing searches.yaml directly: ' + err.message, { kind: 'err' });
+    }
+  });
+
   document.addEventListener('keydown', function (e) {
     var sec = document.getElementById(current);
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       var f = sec.querySelector('form[data-ajax]');
-      if (f) { e.preventDefault(); f.requestSubmit(f.querySelector('.sec-foot .btn.primary') || undefined); }
+      var b = f && f.querySelector('.sec-foot .btn.primary');
+      if (f) { e.preventDefault(); if (!b || !b.disabled) f.requestSubmit(b || undefined); }
       return;
     }
     if (V.typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;

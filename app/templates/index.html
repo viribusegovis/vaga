@@ -71,8 +71,9 @@
     <a href="{{ url(q='') }}">clear</a></span>{% endif %}
   <span class="grow"></span>
   <span><kbd>j</kbd> <kbd>k</kbd> move · <kbd>?</kbd> all keys</span>
-  <form action="/enrich" method="post" class="inline" data-ajax>
-    <button class="btn sm quiet" data-busy="Starting…"
+  <form action="/enrich" method="post" class="inline" data-ajax data-poll
+        data-ok="Re-reading every description in the background.">
+    <button class="btn sm quiet" data-busy="Starting…" data-while-idle {% if run.state == 'running' %}disabled{% endif %}
             title="Re-read every cached description with the local model, in the background">
       Re-read descriptions</button>
   </form>
@@ -270,6 +271,12 @@
     if (sortV && sortV !== 'score') u.set('sort', sortV);
     // the address bar, the sort links and the hidden search fields follow along
     history.replaceState(null, '', '/?' + u.toString());
+    back = location.pathname + location.search;
+    list.querySelectorAll('a[href^="/job/"]').forEach(function (a) {
+      var h = new URL(a.href);
+      h.searchParams.set('back', back);
+      a.href = h.pathname + h.search + h.hash;
+    });
     filter();
   }
   if (full) {
@@ -321,21 +328,28 @@
     });
     if (old !== st) { count(old, -1); count(st, 1); }
   }
-  async function mark(row, st, quiet) {
+  // Set a status, showing it at once and putting the old one back if the save
+  // fails. Raises on failure so the caller can tell.
+  async function setStatus(row, st) {
     var was = row.dataset.status;
-    if (st === was) st = 'new';            // pressing the current status resets it
-    paintStatus(row, st);                  // optimistic: the row changes now
+    paintStatus(row, st);
     try {
       await V.post('/mark/' + row.dataset.id, V.form({ status: st, back: back }));
-      if (!quiet) {
-        var title = row.querySelector('[data-open]').textContent;
-        V.toast(LABEL[st] + ': ' + title, { kind: 'ok', action: 'Undo',
-          onAction: function () { mark(row, was, true).then(function () { V.toast('Undone.'); }); } });
-      }
     } catch (err) {
       paintStatus(row, was);
       V.toast('Could not save the status: ' + err.message, { kind: 'err' });
+      throw err;
     }
+  }
+  // Pressing the current status resets it to new; anything else sets it.
+  function mark(row, st) {
+    var was = row.dataset.status;
+    var to = st === was ? 'new' : st;
+    setStatus(row, to).then(function () {
+      var title = row.querySelector('[data-open]').textContent;
+      V.toast(LABEL[to] + ': ' + title, { kind: 'ok', action: 'Undo',
+        onAction: function () { setStatus(row, was).then(function () { V.toast('Undone.'); }, function () {}); } });
+    }, function () {});
   }
 
   /* -------------------------------------------------------------- notes */
@@ -418,6 +432,8 @@
       case 'Escape': closePop(); if (sel && sel.classList.contains('open')) toggle(sel, false); return;
     }
     if (!sel) return;
+    // Enter and Space belong to whatever button or link has focus.
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('a, button, summary, dialog')) return;
     switch (e.key) {
       case 'Enter': case 'o': e.preventDefault(); location.href = sel.querySelector('[data-open]').href; return;
       case ' ': case 'e': e.preventDefault(); toggle(sel); return;

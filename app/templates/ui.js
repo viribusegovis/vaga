@@ -91,7 +91,8 @@
       // The routes' generic "Saved." says less than the form's own message.
       var said = (!r.msg || r.msg === 'Saved.') && form.dataset.ok ? form.dataset.ok : (r.msg || 'Saved.');
       V.toast(said, { kind: r.kind });
-      form.dispatchEvent(new CustomEvent('saved', { detail: r }));
+      form.dispatchEvent(new CustomEvent('saved', { detail: r, bubbles: true }));
+      if (form.hasAttribute('data-poll')) V.kick();
     } catch (err) {
       V.toast('Could not save: ' + err.message, { kind: 'err' });
     }
@@ -158,9 +159,14 @@
       running = s.state === 'running';
       reading = s.reading === 'running';
       paint(s);
-      pollTimer = setTimeout(V.poll, running || reading ? 2000 : 15000);
+      if (kicks > 0) kicks--;
+      pollTimer = setTimeout(V.poll, running || reading || kicks > 0 ? 1500 : 15000);
     }).catch(function () { pollTimer = setTimeout(V.poll, 30000); });
   };
+  // After starting something, poll fast for a while: the worker thread may not
+  // have marked itself running yet when the first answer comes back.
+  var kicks = 0;
+  V.kick = function () { kicks = 6; V.poll(); };
   el('live-fresh').addEventListener('click', function () { location.reload(); });
 
   // Fetch buttons start a run without leaving the page.
@@ -169,9 +175,9 @@
       e.preventDefault();
       try {
         await V.post(f.getAttribute('action'), new FormData(f));
-        running = true; V.started = true;
+        V.started = true;
         V.toast(f.dataset.run + ' started. Results arrive in the background.');
-        V.poll();
+        V.kick();
       } catch (err) {
         V.toast('Could not start: ' + err.message, { kind: 'err' });
       }

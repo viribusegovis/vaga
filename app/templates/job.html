@@ -249,18 +249,25 @@
     tag.textContent = st;
     tag.className = 'tag status-tag ' + (st === 'applied' ? 'solid' : st === 'interested' ? 'acc' : 'strike');
   }
-  async function mark(st, quiet) {
+  async function setStatus(st) {
     var was = status;
-    if (st === was) st = 'new';
     paint(st);
     try {
       await V.post('/mark/' + JOB, V.form({ status: st, back: '/job/' + JOB }));
-      if (!quiet) V.toast(st === 'new' ? 'Reset to new.' : 'Marked ' + st + '.', { kind: 'ok', action: 'Undo',
-        onAction: function () { mark(was, true); } });
     } catch (err) {
       paint(was);
       V.toast('Could not save the status: ' + err.message, { kind: 'err' });
+      throw err;
     }
+  }
+  // Pressing the current status resets it to new; Undo restores exactly.
+  function mark(st) {
+    var was = status;
+    var to = st === was ? 'new' : st;
+    setStatus(to).then(function () {
+      V.toast(to === 'new' ? 'Reset to new.' : 'Marked ' + to + '.', { kind: 'ok', action: 'Undo',
+        onAction: function () { setStatus(was).then(function () { V.toast('Undone.'); }, function () {}); } });
+    }, function () {});
   }
   marks.addEventListener('click', function (e) {
     var b = e.target.closest('[data-mark]');
