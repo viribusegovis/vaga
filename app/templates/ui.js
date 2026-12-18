@@ -75,11 +75,13 @@
     try {
       var r = await V.post(action, new FormData(form));
       if (form.dataset.ajax === 'reload' && r.kind !== 'err') {
-        sessionStorage.setItem('vaga-flash', JSON.stringify([r.msg || 'Saved.', r.kind]));
+        sessionStorage.setItem('vaga-flash', JSON.stringify([r.msg || form.dataset.ok || 'Saved.', r.kind]));
         location.reload();
         return;
       }
-      V.toast(r.msg || form.dataset.ok || 'Saved.', { kind: r.kind });
+      // The routes' generic "Saved." says less than the form's own message.
+      var said = (!r.msg || r.msg === 'Saved.') && form.dataset.ok ? form.dataset.ok : (r.msg || 'Saved.');
+      V.toast(said, { kind: r.kind });
       form.dispatchEvent(new CustomEvent('saved', { detail: r }));
     } catch (err) {
       V.toast('Could not save: ' + err.message, { kind: 'err' });
