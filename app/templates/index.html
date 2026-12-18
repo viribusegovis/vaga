@@ -1,235 +1,380 @@
 {% extends "base.html" %}
 {% block title %}Vaga — {{ counts.all }} jobs{% endblock %}
 
+{% macro mode_tag(j, llm) -%}
+  {% if j.mode == 'remote' %}<span class="tag ok">Remote</span>
+  {% elif j.mode == 'hybrid' %}<span class="tag">Hybrid{% if llm.onsite_days_per_week %} · {{ llm.onsite_days_per_week }}d office{% endif %}</span>
+  {% elif j.mode == 'onsite' %}<span class="tag warn">On-site</span>
+  {% else %}<span class="tag">Mode unstated</span>{% endif %}
+{%- endmacro %}
+
 {% block body %}
 
-<div id="update" class="banner info" hidden style="cursor:pointer"
-     onclick="location.reload()"><strong id="update-text"></strong>
-  <span class="muted"> — click to refresh. Nothing moves until you do.</span></div>
+<div class="filters" role="search">
+  <form class="search" action="/" method="get" id="search-form">
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+    <input type="search" name="q" id="q" value="{{ q }}" autocomplete="off"
+           placeholder="Filter jobs…" title="Filters as you type; Enter also searches the descriptions" aria-label="Search jobs">
+    {% for k, v in [('status', status), ('sort', sort), ('mode', mode), ('src', src), ('age', age)] %}
+      {% if v and v != 'all' %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endif %}
+    {% endfor %}
+    <kbd>/</kbd>
+  </form>
 
-{% if run.state == 'running' %}
-  <div class="banner info">
-    <span class="spin" style="border-color:var(--line-2);border-top-color:var(--accent)"></span>
-    <strong>Searching…</strong> <span id="step" class="muted">{{ run.step }}</span>
-    <span class="muted"> — results appear as they arrive; this page won't jump.</span>
-  </div>
-{% elif run.output %}
-  <div class="banner {{ 'err' if run.failed else 'ok' }}">
-    <strong>{{ 'Run failed' if run.failed else 'Last run' }}</strong>
-    <pre>{{ run.output }}</pre>
-  </div>
-{% endif %}
-
-{% if flash %}<div class="banner {{ flash_kind|default('ok') }}">{{ flash }}</div>{% endif %}
-
-<div class="toolbar">
-  <div class="pills">
+  <nav class="seg" aria-label="Status" id="status-seg">
     {% for s, label in [('all','All'), ('new','New'), ('interested','Interested'),
                         ('applied','Applied'), ('dismissed','Dismissed')] %}
-      <a href="{{ url(status=s) }}" class="{{ 'on' if status == s }}">
+      <a href="{{ url(status=s) }}" class="{{ 'on' if status == s }}" data-count="{{ s }}">
         {{ label }} <span class="n">{{ counts.get(s, 0) }}</span></a>
     {% endfor %}
-  </div>
+  </nav>
 
-  <span class="grow"></span>
-
-  <select onchange="location = this.value">
-    {% for v, label in [('score','Best match'), ('date','Newest'), ('company','Company')] %}
-      <option value="{{ url(sort=v) }}" {{ 'selected' if sort == v }}>{{ label }}</option>
+  <nav class="seg" aria-label="Work mode">
+    {% for v, label in [('','Any'), ('remote','Remote'), ('hybrid','Hybrid'), ('reachable','Commutable')] %}
+      <a href="{{ url(mode=v) }}" class="{{ 'on' if mode == v }}">{{ label }}</a>
     {% endfor %}
-  </select>
+  </nav>
 
-  <select onchange="location = this.value">
-    {% for v, label in [('','Any location'), ('remote','Remote only'),
-                        ('hybrid','Hybrid'), ('reachable','Commutable only')] %}
-      <option value="{{ url(mode=v) }}" {{ 'selected' if mode == v }}>{{ label }}</option>
+  <nav class="seg" aria-label="Source">
+    {% for v, label in [('','All sources'), ('careers','Career sites'), ('linkedin','LinkedIn')] %}
+      <a href="{{ url(src=v) }}" class="{{ 'on' if src == v }}">{{ label }}</a>
     {% endfor %}
-  </select>
+  </nav>
 
-  <select onchange="location = this.value">
-    {% for v, label in [('','Posted any time'), ('1','Posted today'), ('3','Last 3 days'),
+  <div class="pick">
+  <select onchange="location = this.value" aria-label="Posted within">
+    {% for v, label in [('','Any time'), ('1','Today'), ('3','Last 3 days'),
                         ('7','Last 7 days'), ('30','Last 30 days')] %}
       <option value="{{ url(age=v) }}" {{ 'selected' if age == v }}>{{ label }}</option>
     {% endfor %}
   </select>
-
-  <select onchange="location = this.value">
-    {% for v, label in [('','All sources'), ('careers','Career sites'), ('linkedin','LinkedIn')] %}
-      <option value="{{ url(src=v) }}" {{ 'selected' if src == v }}>{{ label }}</option>
+  <select onchange="location = this.value" aria-label="Sort">
+    {% for v, label in [('score','Best match'), ('date','Newest'), ('company','Company')] %}
+      <option value="{{ url(sort=v) }}" {{ 'selected' if sort == v }}>{{ label }}</option>
     {% endfor %}
   </select>
+  </div>
+</div>
 
-  <form action="/enrich" method="post">
-    <button class="btn btn-ghost" {% if run.state == 'running' %}disabled{% endif %}
-            title="Re-read every cached description with the local model">
+{% if run.output and run.state != 'running' %}
+  <details class="note {{ 'err' if run.failed else 'ok' }}">
+    <summary><b>{{ 'Last run failed' if run.failed else 'Last run' }}</b>
+      — {{ run.output.splitlines()[-1] }}</summary>
+    <pre>{{ run.output }}</pre>
+  </details>
+{% endif %}
+
+<div class="result-line">
+  <span id="shown-count" class="num">{{ jobs|length }} shown</span>
+  {% if q %}<span>matching “{{ q }}” in title, company or description ·
+    <a href="{{ url(q='') }}">clear</a></span>{% endif %}
+  <span class="grow"></span>
+  <span><kbd>j</kbd> <kbd>k</kbd> move · <kbd>?</kbd> all keys</span>
+  <form action="/enrich" method="post" class="inline" data-ajax>
+    <button class="btn sm quiet" data-busy="Starting…"
+            title="Re-read every cached description with the local model, in the background">
       Re-read descriptions</button>
   </form>
 </div>
 
-{% if q %}
-  <p class="muted" style="margin:-4px 0 14px">
-    {{ jobs|length }} match “{{ q }}” · <a href="{{ url(q='') }}">clear</a></p>
-{% endif %}
-
+{% if jobs %}
+<div class="list" id="list">
 {% for j in jobs %}
   {% set llm = j.llm or {} %}
-  <article class="card job {{ tier(j.score) }} {{ 'is-dismissed' if j.status == 'dismissed' }}">
-    <div class="job-head">
-      {% if j.logo %}
-        <img class="logo" src="/logo/{{ j.id }}" alt="" loading="lazy"
-             onerror="this.replaceWith(Object.assign(document.createElement('div'),
-                      {className:'logo-fb', textContent:'{{ (j.company or '?')[0]|upper }}'}))">
-      {% else %}
-        <div class="logo-fb">{{ (j.company or '?')[0]|upper }}</div>
-      {% endif %}
-
-      <div style="min-width:0">
-        <h2><a href="/job/{{ j.id }}?back={{ back|urlencode }}">{{ j.title }}</a></h2>
-        <div class="sub">
-          <b>{{ j.company }}</b>
-          {% if j.location %}<span class="dot">·</span>{{ j.location }}{% endif %}
-          {% if j.age_days is not none %}
-            <span class="dot">·</span>{{ 'today' if j.age_days == 0 else j.age_days ~ 'd ago' }}
+  {% set st = j.status or 'new' %}
+  <div class="row {{ tier(j.score) }} {{ 'is-dismissed' if st == 'dismissed' }}" id="j-{{ j.id }}"
+       data-id="{{ j.id }}" data-status="{{ st }}"
+       data-hay="{{ (j.title ~ ' ' ~ j.company ~ ' ' ~ (j.location or '') ~ ' ' ~ (llm.summary or ''))|lower }}">
+    <div class="row-main">
+      <button class="score" type="button" data-why aria-label="Score {{ j.score }}, show breakdown"
+              title="Why {{ j.score }}?">{{ j.score }}</button>
+      <span class="logo" aria-hidden="true">{{ (j.company or '?')[0]|upper }}{% if j.logo %}<img
+        src="/logo/{{ j.id }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}</span>
+      <div class="row-text">
+        <div class="row-title"><a href="/job/{{ j.id }}?back={{ back|urlencode }}" data-open>{{ j.title }}</a></div>
+        <div class="row-sub"><b>{{ j.company }}</b>{% if j.location %}<span class="sep">·</span>{{ j.location }}{% endif %}{% if j.source and j.source != 'linkedin' %}<span class="sep">·</span>{{ sources.get(j.source, j.source) }}{% endif %}</div>
+        <div class="row-note" {% if not j.note %}hidden{% endif %}>{{ j.note or '' }}</div>
+      </div>
+      <div class="row-side">
+        <div class="tags">
+          <span class="tag status-tag {{ 'solid' if st == 'applied' else ('acc' if st == 'interested' else 'strike') }}"
+                {% if st == 'new' %}hidden{% endif %}>{{ st }}</span>
+          {% if j.closed %}<span class="tag bad" title="Its board stopped listing it on {{ j.closed }}">Closed</span>{% endif %}
+          {{ mode_tag(j, llm) }}
+          {% if j.commute is not none and j.mode != 'remote' %}
+            <span class="tag {{ 'ok' if j.commute >= 0.8 else ('warn' if j.commute >= 0.5 else 'bad') }}"
+                  title="Commute: 1.00 is free, 0.00 is impossible">{{ '%.2f'|format(j.commute) }}</span>
           {% endif %}
         </div>
+        <span class="row-age" title="{{ j.posted or 'date not stated' }}">{% if j.age_days is none %}—{% elif j.age_days == 0 %}today{% else %}{{ j.age_days }}d{% endif %}</span>
+        <button class="row-toggle" type="button" data-toggle aria-label="Details" aria-expanded="false">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5L6.5 5 3 8.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
       </div>
-
-      <div class="score" title="{{ j.score }} out of 100">{{ j.score }}</div>
     </div>
 
-    {% if llm.summary %}<p class="summary">{{ llm.summary }}</p>{% endif %}
-
-    <div class="chips">
-      {% if j.status != 'new' %}
-        <span class="chip status-{{ j.status }}">{{ j.status }}</span>
-      {% endif %}
-      {% if j.closed %}<span class="chip bad" title="Its board stopped listing it on {{ j.closed }}">
-        No longer listed</span>{% endif %}
-      {% if j.source and j.source != 'linkedin' %}
-        <span class="chip" title="Read from the company's own job board">
-          {{ sources.get(j.source, j.source) }}</span>{% endif %}
-
-      {% if j.mode == 'remote' %}<span class="chip ok">Remote</span>
-      {% elif j.mode == 'hybrid' %}
-        <span class="chip">Hybrid{% if llm.onsite_days_per_week %}
-          · {{ llm.onsite_days_per_week }} day{{ 's' if llm.onsite_days_per_week != 1 }} in office{% endif %}</span>
-      {% elif j.mode == 'onsite' %}<span class="chip warn">On-site</span>
-      {% else %}<span class="chip faint">Mode unstated</span>{% endif %}
-
-      {% if j.commute is not none %}
-        <span class="chip {{ 'ok' if j.commute >= 0.8 else ('warn' if j.commute >= 0.5 else 'bad') }}"
-              title="1.00 is free, 0.00 is impossible">Commute {{ '%.2f'|format(j.commute) }}</span>
-      {% endif %}
-
-      {% if llm.years_required %}
-        <span class="chip {{ 'warn' if llm.years_are_hard_requirement else '' }}">
-          {{ llm.years_required }}+ yrs{{ ' required' if llm.years_are_hard_requirement else ' preferred' }}</span>
-      {% endif %}
-
-      {% if llm.junior_suitable is defined and not llm.junior_suitable %}
-        <span class="chip bad">Not junior</span>
-      {% endif %}
-
-      {% if llm.salary %}<span class="chip ok">{{ llm.salary }}</span>{% endif %}
-      {% if j.employment_type %}<span class="chip">{{ j.employment_type }}</span>{% endif %}
-      {% if j.seniority and j.seniority != 'Not Applicable' %}
-        <span class="chip">{{ j.seniority }}</span>{% endif %}
-      {% for lang in llm.languages_required or [] %}
-        <span class="chip">{{ lang }}</span>{% endfor %}
-      {% if j.id in started %}<span class="chip ok">CV tailored</span>{% endif %}
-      {% if j.description and not j.llm %}
-        <span class="chip warn" title="Scored on keywords only">Not read by model</span>
-      {% endif %}
-    </div>
-
-    <details class="disc">
-      <summary>Match breakdown</summary>
+    <div class="row-more">
+      {% if llm.summary %}<p class="summary">{{ llm.summary }}</p>{% endif %}
+      <div class="tags">
+        {% if llm.years_required %}<span class="tag {{ 'warn' if llm.years_are_hard_requirement }}">
+          {{ llm.years_required }}+ yrs {{ 'required' if llm.years_are_hard_requirement else 'preferred' }}</span>{% endif %}
+        {% if llm.junior_suitable is defined and not llm.junior_suitable %}<span class="tag bad">Not junior</span>{% endif %}
+        {% if llm.salary %}<span class="tag ok">{{ llm.salary }}</span>{% endif %}
+        {% if j.employment_type %}<span class="tag">{{ j.employment_type }}</span>{% endif %}
+        {% if j.seniority and j.seniority != 'Not Applicable' %}<span class="tag">{{ j.seniority }}</span>{% endif %}
+        {% for lang in llm.languages_required or [] %}<span class="tag">{{ lang }}</span>{% endfor %}
+        {% if j.id in started %}<span class="tag ok">CV tailored</span>{% endif %}
+        {% if j.description and not j.llm %}<span class="tag warn" title="Scored on keywords only">Not read by model</span>{% endif %}
+      </div>
       <ul class="why">{% for r in j.reasons %}<li>{{ r }}</li>{% endfor %}</ul>
-    </details>
-
-    {% if j.description_html or j.description %}
-      <details class="disc">
-        <summary>Full description</summary>
-        <div class="desc">
-          {% if j.description_html %}{{ j.description_html|safe }}
-          {% else %}<p>{{ j.description }}</p>{% endif %}
+      <div class="row-actions">
+        <div class="seg" role="group" aria-label="Status">
+          {% for s, label in [('interested','Interested'), ('applied','Applied'), ('dismissed','Dismiss')] %}
+            <button type="button" data-mark="{{ s }}" class="{{ 'on' if st == s }}"
+                    aria-pressed="{{ 'true' if st == s else 'false' }}">{{ label }}</button>
+          {% endfor %}
         </div>
-      </details>
-    {% endif %}
-
-    <div class="job-foot">
-      {% for s, label in [('interested','Interested'), ('applied','Applied'),
-                          ('dismissed','Dismiss'), ('new','Reset')] %}
-        {% if s != j.status %}
-          <form action="/mark/{{ j.id }}" method="post">
-            <input type="hidden" name="status" value="{{ s }}">
-            <input type="hidden" name="back" value="{{ back }}">
-            <button class="btn btn-ghost btn-sm">{{ label }}</button>
-          </form>
-        {% endif %}
-      {% endfor %}
-
-      <form action="/note/{{ j.id }}" method="post" style="flex:1; display:flex; gap:7px">
-        <input type="hidden" name="back" value="{{ back }}">
-        <input class="note-in" type="text" name="note" value="{{ j.note or '' }}"
-               placeholder="Add a note…">
-        <button class="btn btn-ghost btn-sm">Save</button>
-      </form>
-
-      <a class="btn {{ 'btn-ghost' if j.id not in started }} btn-sm"
-         href="/job/{{ j.id }}?back={{ back|urlencode }}#tailor"
-         title="{{ 'Open the tailored CV for this posting' if j.id in started
-                   else 'Tailor your CV to this posting' }}">
-        {{ 'Edit CV & cover ›' if j.id in started else 'Tailor CV ›' }}</a>
+        <form class="note-field" action="/note/{{ j.id }}" method="post" data-note>
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="text" name="note" value="{{ j.note or '' }}" placeholder="Note…" aria-label="Note">
+          <button class="btn sm">Save</button>
+        </form>
+        <span class="grow"></span>
+        <a class="btn sm" href="/job/{{ j.id }}?back={{ back|urlencode }}#tailor">
+          {{ 'Edit CV & cover' if j.id in started else 'Tailor CV' }}</a>
+        <a class="btn sm primary" href="/job/{{ j.id }}?back={{ back|urlencode }}">Open</a>
+      </div>
     </div>
-  </article>
-{% else %}
-  <div class="empty">
-    <h2>Nothing here yet</h2>
-    <p>{% if q or status != 'all' or age %}No jobs match this filter.
-         <a href="/">Show everything</a>.
-       {% else %}Hit <strong>Fetch new</strong> to search LinkedIn and the career sites, or widen your
-         searches in <a href="/settings">Preferences</a>.{% endif %}</p>
   </div>
 {% endfor %}
+</div>
+<div class="empty" id="no-match" hidden>No job on this page matches. Press <kbd>Enter</kbd> to search descriptions too.</div>
+{% else %}
+  <div class="list"><div class="empty">
+    {% if q or status != 'all' or age or mode or src %}
+      No jobs match these filters. <a href="/">Show everything</a>.
+    {% else %}
+      No jobs yet. <b>Fetch new</b> searches LinkedIn and the career sites; widen your searches in
+      <a href="/settings#searches">Preferences</a>.
+    {% endif %}
+  </div></div>
+{% endif %}
 
 {% if rejected and status == 'all' and not q %}
-  <details class="card sec" style="padding:14px 18px">
-    <summary style="cursor:pointer; font-weight:600; font-size:14px">
-      {{ rejected|length }} filtered out by your hard rules</summary>
-    <ul class="why" style="margin-top:10px">
-      {% for t, c, r in rejected %}
-        <li><strong>{{ t }}</strong> — {{ c }} <span class="faint">· {{ r }}</span></li>
-      {% endfor %}
-    </ul>
+  <details class="cut">
+    <summary>{{ rejected|length }} filtered out by your deal-breakers</summary>
+    <div class="panel"><table class="cut-table">
+      {% for t, c, r in rejected %}<tr><td>{{ t }}</td><td class="muted">{{ c }}</td><td>{{ r }}</td></tr>{% endfor %}
+    </table></div>
   </details>
 {% endif %}
 
+<div class="pop" id="pop" hidden role="dialog" aria-label="Score breakdown"></div>
+{% endblock %}
+
+{% block keys %}
+  <span><kbd>j</kbd><kbd>k</kbd></span><span>Next / previous job</span>
+  <span><kbd>Enter</kbd><kbd>o</kbd></span><span>Open the selected job</span>
+  <span><kbd>Space</kbd><kbd>e</kbd></span><span>Expand or collapse details</span>
+  <span><kbd>i</kbd></span><span>Mark interested (again to reset)</span>
+  <span><kbd>a</kbd></span><span>Mark applied (again to reset)</span>
+  <span><kbd>d</kbd></span><span>Dismiss (again to reset)</span>
+  <span><kbd>n</kbd></span><span>Edit the note</span>
+  <span><kbd>w</kbd></span><span>Score breakdown</span>
+  <span><kbd>/</kbd></span><span>Focus the filter</span>
+  <span><kbd>Esc</kbd></span><span>Close, clear the filter, leave a field</span>
+{% endblock %}
+
+{% block scripts %}
 <script>
 (function () {
-  // Watch for background runs finishing. A finished run does NOT reorder the
-  // list underneath you — it raises a banner and waits for you to take it.
-  var seq = {{ seq }};
-  var banner = document.getElementById('update');
-  var text = document.getElementById('update-text');
-  var step = document.getElementById('step');
-  var wasRunning = {{ 'true' if run.state == 'running' else 'false' }};
+  'use strict';
+  var V = window.Vaga;
+  var list = document.getElementById('list');
+  var q = document.getElementById('q');
+  var back = {{ back|tojson }};
+  var rows = list ? Array.prototype.slice.call(list.querySelectorAll('.row')) : [];
+  var sel = null;
 
-  function poll() {
-    fetch('/status').then(function (r) { return r.json(); }).then(function (s) {
-      if (step && s.step) { step.textContent = s.step; }
-      if (s.seq !== seq) {
-        // Something landed since this page rendered.
-        text.textContent = 'New jobs have been fetched';
-        banner.hidden = false;
-      } else if (wasRunning && s.state === 'idle') {
-        location.reload();          // the run we were already watching finished
+  function visible() { return rows.filter(function (r) { return !r.hidden; }); }
+
+  function select(row, scroll) {
+    if (sel) sel.classList.remove('sel');
+    sel = row;
+    if (!row) return;
+    row.classList.add('sel');
+    if (scroll) {
+      var top = row.getBoundingClientRect().top;
+      var bar = 48 + document.querySelector('.filters').offsetHeight;
+      if (top < bar + 4 || row.getBoundingClientRect().bottom > innerHeight - 8) {
+        window.scrollBy(0, top - bar - innerHeight / 3);
       }
-      setTimeout(poll, s.state === 'running' ? 2000 : 15000);
-    }).catch(function () { setTimeout(poll, 30000); });
+    }
   }
-  setTimeout(poll, wasRunning ? 2000 : 15000);
+
+  function toggle(row, open) {
+    var now = open === undefined ? !row.classList.contains('open') : open;
+    row.classList.toggle('open', now);
+    row.querySelector('[data-toggle]').setAttribute('aria-expanded', now);
+  }
+
+  /* -------------------------------------------------------------- filter */
+  // Instant, on what the page already holds. Enter asks the server, which
+  // also searches the full descriptions.
+  var noMatch = document.getElementById('no-match');
+  var shown = document.getElementById('shown-count');
+  var serverQ = q.value;
+  function filter() {
+    var needle = q.value.trim().toLowerCase();
+    if (needle === serverQ.toLowerCase()) needle = '';
+    var n = 0;
+    rows.forEach(function (r) {
+      var hit = !needle || r.dataset.hay.indexOf(needle) !== -1;
+      r.hidden = !hit;
+      if (hit) n++;
+    });
+    if (noMatch) noMatch.hidden = n > 0;
+    if (list) list.hidden = n === 0;
+    shown.textContent = n + ' shown';
+    if (sel && sel.hidden) select(null);
+  }
+  q.addEventListener('input', filter);
+
+  /* -------------------------------------------------------------- status */
+  var LABEL = { interested: 'Interested', applied: 'Applied', dismissed: 'Dismissed', 'new': 'Reset to new' };
+  function count(s, delta) {
+    var a = document.querySelector('#status-seg [data-count="' + s + '"] .n');
+    if (a) a.textContent = +a.textContent + delta;
+  }
+  function paintStatus(row, st) {
+    var old = row.dataset.status;
+    row.dataset.status = st;
+    row.classList.toggle('is-dismissed', st === 'dismissed');
+    var tag = row.querySelector('.status-tag');
+    tag.hidden = st === 'new';
+    tag.textContent = st;
+    tag.className = 'tag status-tag ' + (st === 'applied' ? 'solid' : st === 'interested' ? 'acc' : 'strike');
+    row.querySelectorAll('[data-mark]').forEach(function (b) {
+      var on = b.dataset.mark === st;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on);
+    });
+    if (old !== st) { count(old, -1); count(st, 1); }
+  }
+  async function mark(row, st, quiet) {
+    var was = row.dataset.status;
+    if (st === was) st = 'new';            // pressing the current status resets it
+    paintStatus(row, st);                  // optimistic: the row changes now
+    try {
+      await V.post('/mark/' + row.dataset.id, V.form({ status: st, back: back }));
+      if (!quiet) {
+        var title = row.querySelector('[data-open]').textContent;
+        V.toast(LABEL[st] + ': ' + title, { kind: 'ok', action: 'Undo',
+          onAction: function () { mark(row, was, true).then(function () { V.toast('Undone.'); }); } });
+      }
+    } catch (err) {
+      paintStatus(row, was);
+      V.toast('Could not save the status: ' + err.message, { kind: 'err' });
+    }
+  }
+
+  /* -------------------------------------------------------------- notes */
+  document.querySelectorAll('form[data-note]').forEach(function (f) {
+    f.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var row = f.closest('.row');
+      var text = f.note.value.trim();
+      try {
+        await V.post(f.getAttribute('action'), new FormData(f));
+        var line = row.querySelector('.row-note');
+        line.textContent = text; line.hidden = !text;
+        f.note.defaultValue = f.note.value;
+        V.toast(text ? 'Note saved.' : 'Note cleared.', { kind: 'ok' });
+        f.note.blur();
+      } catch (err) {
+        V.toast('Could not save the note: ' + err.message, { kind: 'err' });
+      }
+    });
+  });
+
+  /* -------------------------------------------------------------- popover */
+  var pop = document.getElementById('pop');
+  var popFor = null;
+  function why(row) {
+    if (popFor === row) { closePop(); return; }
+    var b = row.querySelector('[data-why]');
+    pop.innerHTML = '';
+    var h = document.createElement('div');
+    h.className = 'label';
+    h.textContent = 'Why ' + b.textContent.trim();
+    pop.appendChild(h);
+    pop.appendChild(row.querySelector('.why').cloneNode(true));
+    pop.hidden = false;
+    var r = b.getBoundingClientRect();
+    pop.style.left = Math.max(8, Math.min(r.left + scrollX, scrollX + innerWidth - pop.offsetWidth - 12)) + 'px';
+    pop.style.top = (r.bottom + scrollY + 6) + 'px';
+    popFor = row;
+  }
+  function closePop() { pop.hidden = true; popFor = null; }
+  document.addEventListener('click', function (e) {
+    if (!pop.hidden && !pop.contains(e.target) && !e.target.closest('[data-why]')) closePop();
+  });
+  addEventListener('resize', closePop);
+
+  /* -------------------------------------------------------------- clicks */
+  if (list) list.addEventListener('click', function (e) {
+    var row = e.target.closest('.row');
+    if (!row) return;
+    select(row, false);
+    var t;
+    if ((t = e.target.closest('[data-why]'))) { why(row); return; }
+    if ((t = e.target.closest('[data-mark]'))) { mark(row, t.dataset.mark); return; }
+    if ((t = e.target.closest('[data-toggle]'))) { toggle(row); return; }
+    // A click on the row's empty space expands it; links and fields act as usual.
+    if (e.target.closest('.row-main') && !e.target.closest('a, button, input, form')) toggle(row);
+  });
+
+  /* -------------------------------------------------------------- keys */
+  document.addEventListener('keydown', function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (V.typing(e)) {
+      if (e.key === 'Escape') {
+        if (e.target === q && q.value) { q.value = ''; filter(); }
+        else e.target.blur();
+      }
+      return;
+    }
+    if (document.getElementById('keys').open) return;
+    var vis = visible();
+    var i = sel ? vis.indexOf(sel) : -1;
+    switch (e.key) {
+      case '/': e.preventDefault(); q.focus(); q.select(); return;
+      case 'j': case 'ArrowDown':
+        if (e.key === 'ArrowDown' && !sel) return;
+        e.preventDefault(); select(vis[Math.min(i + 1, vis.length - 1)], true); return;
+      case 'k': case 'ArrowUp':
+        if (e.key === 'ArrowUp' && !sel) return;
+        e.preventDefault(); select(vis[Math.max(i - 1, 0)], true); return;
+      case 'Escape': closePop(); if (sel && sel.classList.contains('open')) toggle(sel, false); return;
+    }
+    if (!sel) return;
+    switch (e.key) {
+      case 'Enter': case 'o': e.preventDefault(); location.href = sel.querySelector('[data-open]').href; return;
+      case ' ': case 'e': e.preventDefault(); toggle(sel); return;
+      case 'i': mark(sel, 'interested'); return;
+      case 'a': mark(sel, 'applied'); return;
+      case 'd': mark(sel, 'dismissed'); return;
+      case 'w': why(sel); return;
+      case 'n': e.preventDefault(); toggle(sel, true); sel.querySelector('[data-note] input[name=note]').focus(); return;
+    }
+  });
+
+  // Coming back from a job page: put the selection where it was.
+  var last = sessionStorage.getItem('vaga-sel');
+  if (last && document.getElementById('j-' + last)) select(document.getElementById('j-' + last), true);
+  addEventListener('pagehide', function () {
+    if (sel) sessionStorage.setItem('vaga-sel', sel.dataset.id);
+  });
 })();
 </script>
-
 {% endblock %}

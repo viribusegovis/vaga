@@ -68,8 +68,24 @@ def tier(score, cutoff):
     return "tier-warm" if score >= cutoff - 15 else "tier-cool"
 
 
+@app.middleware("http")
+async def redirects_as_json(request: Request, call_next):
+    """Answer a script's form post with where it would have gone, not the page.
+
+    The forms post and redirect, which a browser follows by loading the next
+    page. The page script posts the same forms with this header instead and
+    shows the outcome in place; the target URL carries the message (msg, kind),
+    so every route keeps its one contract.
+    """
+    response = await call_next(request)
+    if request.headers.get("x-vaga") == "fetch" and response.status_code in (302, 303):
+        return JSONResponse({"redirect": response.headers["location"]})
+    return response
+
+
 def render(name, request, **ctx):
     ctx.setdefault("run", run_state)
+    ctx.setdefault("seq", fetch_seq["n"])
     ctx.setdefault("read", read_state)
     ctx.setdefault("flash", request.query_params.get("msg"))
     ctx.setdefault("flash_kind", request.query_params.get("kind", "ok"))
